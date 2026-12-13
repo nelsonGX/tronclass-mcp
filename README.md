@@ -8,20 +8,25 @@ A local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server 
 
 - CAS login flow for TronClass/FJU eLearn (`https://elearn2.fju.edu.tw` by default).
 - Automatic session reuse and one retry after HTTP 401.
-- 50+ typed MCP tools for common TronClass operations.
-- `raw_api` escape hatch for authenticated calls to arbitrary `/api/*` endpoints.
-- Built-in frontend-discovered endpoint catalog: 251 endpoint patterns across 110 groups.
+- Session tokens never appear in tool results: response headers are stripped server-side.
+- Toolsets: `read`, `student` (default) or `all`, so a student server does not carry instructor/admin write tools.
+- A "what's due" view across courses (homework, forums, questionnaires, exams), forum reading, course bulletins and read status.
+- Slim, paginated results with plain-text descriptions, plus an explicit notice instead of silent truncation for oversized output.
+- `download_file` returns text, xlsx rows per sheet, rendered PDF pages, pictures from PPTX slides, or real base64 in chunks.
+- `raw_api` escape hatch for authenticated `/api/*` calls, GET-only unless writes are explicitly allowed.
+- Built-in frontend-discovered endpoint catalog: 248 endpoint patterns across 107 groups.
 - File upload and homework submission helpers.
 - Peer-review / mutual-evaluation helpers.
 - Unit tests for login/session behavior, catalog helpers, and MCP tool routing.
 
 ## Requirements
 
-- Python 3.11+
+- [uv](https://docs.astral.sh/uv/) (it installs Python 3.11+ for you if needed)
 - TronClass account credentials
-- Python packages:
+- Python packages, installed by `uv sync` from `uv.lock`:
   - `mcp>=1,<2` (the server currently uses the MCP Python SDK v1 FastMCP API)
-  - `pypdf` (PDF text extraction)
+  - `pypdf` (PDF text extraction) and `pypdfium2` + `Pillow` (PDF page rendering)
+  - `openpyxl` (xlsx rows)
   - `requests`
 
 ## Quick start
@@ -29,13 +34,11 @@ A local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server 
 ```bash
 git clone git@github.com:JasonWu55/tronclass-mcp.git
 cd tronclass-mcp
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e '.[dev]'
+uv sync
 
 export TRONCLASS_USERNAME='YOUR_STUDENT_ID'
 export TRONCLASS_PASSWORD='YOUR_PASSWORD'
-python tronclass_mcp.py
+uv run tronclass_mcp.py
 ```
 
 The server speaks MCP over stdio, so it is normally launched by an MCP client instead of run directly in a terminal.
@@ -55,6 +58,10 @@ Settings can come from the environment or from a `.env` file (copy `.env.example
 | `TRONCLASS_LOGIN_USER_AGENT` | No | mobile app UA | User-Agent for CAS login requests. |
 | `TRONCLASS_API_USER_AGENT` | No | mobile/common UA | User-Agent for TronClass API requests. |
 | `TRONCLASS_DOWNLOAD_DIR` | No | — | Folder where `download_file` may save files. Saving is disabled when unset. |
+| `TRONCLASS_TOOLSET` | No | `student` | `read` (read-only tools), `student` (adds upload/submit homework, peer review, notes, personal calendar, mark read) or `all` (adds instructor/admin tools and unrestricted `raw_api`). Also `--toolset`. |
+| `TRONCLASS_RAW_API_WRITE_ALLOW` | No | — | Comma-separated `METHOD /api/path` patterns (`*` wildcard) that `raw_api` may call besides GET, e.g. `POST /api/topics/*/replies`. |
+| `TRONCLASS_DOWNLOAD_HOSTS` | No | TronClass host + `*.` its institution domain | Hosts `download_file(url=...)` may fetch, comma-separated; `*.example.edu` matches subdomains. |
+| `TRONCLASS_MAX_OUTPUT_CHARS` | No | `90000` | Results larger than this are replaced by an `output_truncated` notice with a preview. |
 | `TRONCLASS_MCP_TRANSPORT` | No | `stdio` | `stdio` for local clients, `http` for remote clients such as claude.ai. |
 | `TRONCLASS_MCP_HOST` | No | `127.0.0.1` | HTTP bind address. |
 | `TRONCLASS_MCP_PORT` | No | `8000` | HTTP port. |
@@ -62,14 +69,15 @@ Settings can come from the environment or from a `.env` file (copy `.env.example
 
 ## MCP client setup
 
+Every client below starts the server with `uv run --directory /absolute/path/to/tronclass-mcp tronclass_mcp.py`, which uses the project's locked environment. If the client cannot find `uv` on its `PATH`, use the full path to the `uv` executable (`which uv`, or `where uv` on Windows). `--directory` also makes the server pick up the project's `.env` file.
+
 ### Codex CLI
 
 ```bash
 codex mcp add tronclass \
   --env TRONCLASS_USERNAME=YOUR_STUDENT_ID \
   --env TRONCLASS_PASSWORD=YOUR_PASSWORD \
-  -- /absolute/path/to/tronclass-mcp/.venv/bin/python \
-     /absolute/path/to/tronclass-mcp/tronclass_mcp.py
+  -- uv run --directory /absolute/path/to/tronclass-mcp tronclass_mcp.py
 ```
 
 Check the registration:
@@ -91,8 +99,8 @@ codex mcp remove tronclass
 {
   "mcpServers": {
     "tronclass": {
-      "command": "/absolute/path/to/tronclass-mcp/.venv/bin/python",
-      "args": ["/absolute/path/to/tronclass-mcp/tronclass_mcp.py"],
+      "command": "uv",
+      "args": ["run", "--directory", "/absolute/path/to/tronclass-mcp", "tronclass_mcp.py"],
       "env": {
         "TRONCLASS_USERNAME": "YOUR_STUDENT_ID",
         "TRONCLASS_PASSWORD": "YOUR_PASSWORD"
@@ -118,7 +126,7 @@ claude.ai connects to remote MCP servers over Streamable HTTP, so the server has
    export TRONCLASS_USERNAME='YOUR_STUDENT_ID'
    export TRONCLASS_PASSWORD='YOUR_PASSWORD'
    export TRONCLASS_MCP_TOKEN='THE_TOKEN_FROM_STEP_1'
-   tronclass-mcp --transport http --port 8000
+   uv run tronclass_mcp.py --transport http --port 8000
    ```
 
 3. Expose it over HTTPS, for example with a Cloudflare quick tunnel:
@@ -146,8 +154,8 @@ Add a server entry to `~/.hermes/config.yaml`, then restart Hermes:
 ```yaml
 mcp_servers:
   tronclass:
-    command: "/absolute/path/to/tronclass-mcp/.venv/bin/python"
-    args: ["/absolute/path/to/tronclass-mcp/tronclass_mcp.py"]
+    command: "uv"
+    args: ["run", "--directory", "/absolute/path/to/tronclass-mcp", "tronclass_mcp.py"]
     env:
       TRONCLASS_USERNAME: "YOUR_STUDENT_ID"
       TRONCLASS_PASSWORD: "YOUR_PASSWORD"
@@ -158,66 +166,70 @@ Hermes registers tools with the prefix `mcp_tronclass_`, for example `mcp_troncl
 
 ## Available tools
 
+The toolset decides which tools are registered. Tools marked **student** need `TRONCLASS_TOOLSET=student` (the default) or `all`; tools marked **all** need `all`. To run a read-only server and a separate write server, start two instances with different `TRONCLASS_TOOLSET` values.
+
 ### Server and discovery
 
 | Tool | Description |
 |---|---|
-| `server_info` | Return server metadata and configuration status. |
+| `server_info` | Version, changelog, toolset, tool count and configuration status. A version change means the client should reconnect. |
 | `auth_status` | Log in if needed and return the authenticated session summary. |
-| `endpoint_catalog` | Browse the frontend-discovered TronClass API endpoint catalog. |
-| `endpoint_groups` | Summarize endpoint groups with counts and methods. |
-| `raw_api` | Call an arbitrary authenticated TronClass `/api` endpoint. |
+| `resolve_url` | Turn a pasted TronClass link into course/activity/topic/exam/file IDs and look them up. |
+| `endpoint_catalog` / `endpoint_groups` | Browse the frontend-discovered endpoint catalog. |
+| `raw_api` | Call an authenticated `/api` endpoint no named tool covers. GET-only unless allowed (see configuration). |
 
-### Course, activity, homework, and submissions
-
-| Tool | Description |
-|---|---|
-| `list_todos` | Return the authenticated user's todo list. |
-| `list_my_courses` | Return the authenticated user's course list. |
-| `list_courses_page` | Query the paginated `/api/courses` endpoint. |
-| `get_course` | Fetch a course by ID. |
-| `list_recently_visited_courses` | Return recently visited courses. |
-| `list_semesters` | Return semester metadata. |
-| `list_course_activities` | List activities for a course. |
-| `get_activity` / `create_activity` / `update_activity` / `delete_activity` | Manage activities. |
-| `check_activity_delete` | Check whether an activity can be deleted. |
-| `get_activity_dependencies` | Inspect whether an activity has dependent records. |
-| `mark_activity_read` | Mark one or more course activities as read. |
-| `get_homework` / `update_homework` | Fetch or update homework details. |
-| `list_submissions` / `create_submission` | List or create submissions. |
-| `upload_file` | Upload a local file into TronClass storage. |
-| `upload_file_content` | Upload base64-encoded content (for remote clients such as claude.ai). |
-| `submit_homework_uploads` | Submit uploaded file IDs to a homework activity. |
-
-### Files
+### What's due, courses and activities
 
 | Tool | Description |
 |---|---|
-| `list_activity_files` | List files attached to an activity, with their `upload_id` and `reference_id`. |
-| `list_course_files` | List files attached to every activity in a course. |
-| `download_file` | Fetch a file by `upload_id` or `reference_id`. Text, PDF, DOCX, PPTX and XLSX come back as extracted text, images as images. With `save_to_download_dir`, it also saves the file into `TRONCLASS_DOWNLOAD_DIR`. |
+| `list_due` | Due in the next N days across current courses: todo list + homework, forums, questionnaires and exams, each with a status (`todo`, `open`, `partial`, `done`). |
+| `list_todos` | TronClass' own todo list (mostly unsubmitted homework), slim. |
+| `list_my_courses` | Current-semester courses by default (`all_semesters`, `semester_id` to widen). |
+| `get_course`, `list_semesters`, `list_recently_visited_courses` | Course and term metadata. |
+| `list_course_activities` | Slim, paginated activities with exams merged in; `types`, `include_details`, `include_read_status`. |
+| `list_activity_reads` | Your completion status per activity. |
+| `get_activity`, `get_homework`, `list_exams`, `list_questionnaires`, `list_submissions` | Details. `list_exams(course_id=...)` lists a course's quizzes. |
+| `mark_activity_read` (**student**) | Mark activities as read. |
+| `list_courses_page`, `create_activity`, `update_activity`, `delete_activity`, `check_activity_delete`, `get_activity_dependencies`, `update_homework`, `create_exam`, `delete_exam`, `batch_delete_exams`, `create_submission` (**all**) | Instructor/admin operations. |
 
-### Peer review / mutual evaluation
+### Bulletins and forums
 
 | Tool | Description |
 |---|---|
-| `list_peer_review_todos` | List pending peer-review / mutual-evaluation todos. |
-| `get_peer_submission` | Fetch a peer submitter's submission metadata. |
-| `submit_peer_review_score` | Submit or update a plain-text peer-review score and comment. |
+| `list_course_bulletins` | Course announcements as plain text, newest first; one course or all current courses; `days` filter. |
+| `list_forum_categories` | A course's discussion boards with topic IDs and reply counts. |
+| `list_forum_topics` | Topics in a board, plain text, with unread counts. |
+| `get_forum_topic` | A topic and a page of its replies (author, role, time, attachments); the class roster and student numbers are dropped. |
+| `list_org_bulletins`, `list_org_bulletin_classifications` | Organization-wide bulletins. Create/update/delete are **all**. |
 
-### Calendar, exams, notes, resources, grades, bulletins
+Posting forum replies has no named tool yet; see [Known gaps](#known-gaps).
+
+### Files, uploads and submission
+
+| Tool | Description |
+|---|---|
+| `list_activity_files` / `list_course_files` | Attached files. Pass an entry's `download_file_args` straight to `download_file`. |
+| `download_file` | Fetch by `reference_id`, `upload_id` or `url` (signed links such as `mediaelearn2`); the server downloads the bytes itself. `mode`: `auto` (text; xlsx rows per sheet; images), `text`, `pages` (PDF pages rendered as images, PPTX slide pictures; up to 8 per call via `pages="1-4"`), `base64` (byte ranges via `byte_offset`/`next_offset`). |
+| `upload_file` / `upload_file_content` (**student**) | Upload a local file or base64 content; returns `upload.id`. |
+| `submit_homework_uploads` (**student**) | Submit upload IDs to a homework activity (the activity ID from `list_course_activities`). |
+
+### Peer review, calendar, notes, grades, resources
 
 | Tool family | Tools |
 |---|---|
-| Calendar events | `list_calendar_events`, `create_calendar_event`, `update_calendar_event`, `delete_calendar_event` |
-| Calendar timetables | `list_calendar_timetables`, `create_calendar_timetable`, `update_calendar_timetable` |
-| Exams | `list_exams`, `create_exam`, `delete_exam`, `batch_delete_exams` |
-| Questionnaires | `list_questionnaires` |
-| Notes | `list_notes`, `create_note`, `update_note`, `delete_note` |
+| Peer review | `list_peer_review_todos`, `get_peer_submission`, `submit_peer_review_score` (**student**) |
+| Calendar events | `list_calendar_events`; `create_calendar_event`, `update_calendar_event`, `delete_calendar_event` (**student**) |
+| Calendar timetables (**all**) | `list_calendar_timetables`, `create_calendar_timetable`, `update_calendar_timetable` |
+| Notes | `list_notes`; `create_note`, `update_note`, `delete_note` (**student**) |
 | Grades | `list_grades` |
-| Organization bulletins | `list_org_bulletins`, `create_org_bulletin`, `update_org_bulletin`, `delete_org_bulletin`, `list_org_bulletin_classifications` |
-| Resource groups | `list_resource_groups`, `get_resource_group`, `create_resource_group`, `update_resource_group`, `delete_resource_group`, `list_resource_group_folders`, `list_resource_group_resources` |
+| Resource groups | `list_resource_groups`, `get_resource_group`, `list_resource_group_folders`, `list_resource_group_resources`; create/update/delete (**all**) |
 | Entries | `list_entries` |
+
+## Known gaps
+
+- **Forum replies:** the reply endpoint has not been verified, so there is no `post_forum_reply` tool. To keep posting through `raw_api`, allow exactly that call with `TRONCLASS_RAW_API_WRITE_ALLOW`. `POST /api/topics/*/replies` is a likely pattern but unverified; use the method and path that actually worked.
+- **Class timetable:** `/api/calendar-timetables` returns 404 for FJU student accounts and courses carry no schedule (`classroom_schedule` is null), so there is no timetable tool.
+- **`list_course_activities` 404s:** TronClass has intermittently returned 404 for valid courses. The tool retries once and returns a clear error with a hint.
 
 ## Examples
 
@@ -230,15 +242,23 @@ Call a raw endpoint through an MCP client:
 }
 ```
 
-List course activities:
+List a course's homework and forums with descriptions:
 
 ```json
 {
   "course_id": 123456,
-  "extra_params": {
-    "module_ids": "",
-    "activity_type": ""
-  }
+  "types": ["homework", "forum"],
+  "include_details": true
+}
+```
+
+See slides with diagrams:
+
+```json
+{
+  "reference_id": 32759416,
+  "mode": "pages",
+  "pages": "1-4"
 }
 ```
 
@@ -251,11 +271,11 @@ Upload then submit homework:
 ## Development
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e '.[dev]'
-pytest -q
+uv sync          # installs runtime + dev dependencies from uv.lock
+uv run pytest -q
 ```
+
+Add or upgrade dependencies with `uv add <package>` / `uv lock --upgrade-package <package>` and commit `uv.lock`.
 
 The tests use fake sessions and do not contact TronClass.
 
@@ -274,9 +294,9 @@ Set `TRONCLASS_USERNAME` and `TRONCLASS_PASSWORD` in your MCP client configurati
 
 Verify that:
 
-- The configured Python path exists.
-- `pip install -e .` completed successfully.
-- The configured `tronclass_mcp.py` path is absolute and correct.
+- The client can find `uv` (use its full path if not).
+- `uv sync` completed successfully in the project folder.
+- The `--directory` path is absolute and correct.
 - Credentials are present in the MCP client environment.
 
 ### Login succeeds but API calls fail
@@ -286,3 +306,7 @@ The server retries once on HTTP 401. If failures continue, confirm that the acco
 ### Some endpoints return 403, 404, or 500
 
 The catalog includes frontend-discovered endpoints. Some are role-specific, require exact UI payloads, or are unavailable to student accounts. Use `endpoint_catalog` and `raw_api` to inspect and test the exact request shape.
+
+### New tools do not show up
+
+Remote clients cache the tool list. Compare `server_info.version` with the version you deployed and reconnect the connector if it is older.

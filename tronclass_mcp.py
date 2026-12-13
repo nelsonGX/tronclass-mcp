@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import base64
 import binascii
+import fnmatch
 import html
 import io
 import json
@@ -12,11 +13,14 @@ import os
 import re
 import sys
 import threading
+import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
-from urllib.parse import unquote, urljoin
+from typing import Any, Callable, Optional
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 import requests
 
@@ -34,20 +38,40 @@ except ImportError:
     FastMCP = None  # type: ignore[assignment,misc]
 
 
+__version__ = "0.2.0"
+# Newest first. server_info shows these so a client can tell when it needs to reconnect.
+_CHANGELOG = [
+    "0.2.0: strip response headers (no session token in results); toolsets (read/student/all); "
+    "raw_api GET-only by default; slim + paginated activities, courses default to the current semester; "
+    "forum, course bulletin, read-status, what's-due and URL-resolver tools; download_file renders PDF pages, "
+    "returns xlsx rows per sheet, real base64 in byte ranges, and accepts signed file URLs; output size guard.",
+    "0.1.0: initial release.",
+]
+
 DEFAULT_BASE_URL = "https://elearn2.fju.edu.tw"
 DEFAULT_LOGIN_USER_AGENT = "TronClass/2.14.5 (iPhone; iOS 26.2; Scale/3.00)"
 DEFAULT_API_USER_AGENT = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) TronClass/common"
 )
-_SAFE_HEADER_KEYS = {"content-type", "x-session-id", "set-cookie", "location"}
 _DEFAULT_GROUP_LIMIT = 100
 _MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+_DEFAULT_MAX_OUTPUT_CHARS = 90_000
+_DEFAULT_BASE64_CHUNK = 60_000
+_MAX_PAGE_IMAGES = 8
+_ERROR_TEXT_CHARS = 2_000
+# FJU and most TronClass deployments this server targets are in Taiwan (UTC+8).
+_LOCAL_TZ = timezone(timedelta(hours=8))
 _TEXT_EXTENSIONS = {
     ".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".html", ".htm", ".py", ".java",
     ".c", ".h", ".cpp", ".js", ".ts", ".sql", ".r", ".m", ".ipynb", ".yaml", ".yml",
 }
 _IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
+_TEXTUAL_CONTENT_TYPES = ("text/", "application/json", "application/xml", "application/javascript", "+json", "+xml")
+
+TOOLSETS = ("read", "student", "all")
+_TOOLSET_RANK = {name: rank for rank, name in enumerate(TOOLSETS)}
+DEFAULT_TOOLSET = "student"
 
 
 class TronClassError(RuntimeError):
@@ -109,6 +133,44 @@ def _env_bool(name: str, default: bool) -> bool:
     if value is None:
         return default
     return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _is_textual(content_type: str) -> bool:
+    lowered = content_type.lower()
+    return any(marker in lowered for marker in _TEXTUAL_CONTENT_TYPES)
+
+
+def _download_host_allowed(url: str, base_url: str) -> bool:
+    """Decide whether download_file may fetch a model-supplied URL.
+
+    Allowed: the TronClass host itself and, by default, sibling hosts under the same
+    institution domain (elearn2.fju.edu.tw -> *.fju.edu.tw, which covers mediaelearn2).
+    TRONCLASS_DOWNLOAD_HOSTS (comma-separated host names, "*.domain" for subdomains)
+    replaces the default list.
+    """
+    parts = urlsplit(url)
+    base = urlsplit(base_url)
+    if parts.scheme not in ("https", base.scheme) or not parts.hostname:
+        return False
+    host = parts.hostname.lower()
+    configured = os.getenv("TRONCLASS_DOWNLOAD_HOSTS")
+    if configured:
+        patterns = [item.strip().lower() for item in configured.split(",") if item.strip()]
+    else:
+        base_host = (base.hostname or "").lower()
+        patterns = [base_host]
+        labels = base_host.split(".")
+        # Only widen to "*.parent" when the parent is itself an institution domain
+        # (fju.edu.tw), never a bare public suffix such as edu.tw or com.
+        if len(labels) >= 4:
+            patterns.append("*." + ".".join(labels[1:]))
+    for pattern in patterns:
+        if pattern.startswith("*."):
+            if host.endswith(pattern[1:]):
+                return True
+        elif host == pattern:
+            return True
+    return False
 
 
 class TronClassClient:
@@ -206,13 +268,14 @@ class TronClassClient:
                 "stage": "upload_binary",
                 "status": response.status_code,
                 "text": response.text[:1000],
-                "upload": upload,
+                "upload": {"id": upload_id, "name": upload.get("name")},
             }
         uploaded = self.request("PUT", f"/api/uploads/{upload_id}/uploaded")
         return {
             "ok": bool(uploaded.get("ok")),
             "stage": "complete",
-            "upload": upload,
+            # The signed upload_url is a credential for the storage bucket; keep it out of results.
+            "upload": {key: value for key, value in upload.items() if key not in ("upload_url", "url")},
             "binary_status": response.status_code,
             "mark_uploaded": uploaded,
         }
@@ -260,7 +323,12 @@ class TronClassClient:
         for todo in todos:
             if todo.get("not_scored_num") or "互評" in str(todo.get("title") or ""):
                 peer_review_todos.append(todo)
-        return {"ok": result.get("ok"), "count": len(peer_review_todos), "items": peer_review_todos, "raw": result}
+        return {
+            "ok": result.get("ok"),
+            "status": result.get("status"),
+            "count": len(peer_review_todos),
+            "items": peer_review_todos,
+        }
 
     def get_peer_submission(self, activity_id: int, submitter_id: int) -> dict[str, Any]:
         """Fetch a submitter's homework submission for peer-review inspection."""
@@ -319,38 +387,85 @@ class TronClassClient:
             path = f"/api/uploads/{upload_id}/blob"
         else:
             path = f"/api/uploads/reference/{reference_id}/blob"
+        return self._download_api_path(path)
 
+    def download_url(self, url: str) -> dict[str, Any]:
+        """Download a file from a TronClass link or a signed storage link (e.g. mediaelearn2).
+
+        Only hosts allowed by _download_host_allowed are fetched. TronClass API links are
+        fetched with the session; any other host is fetched without TronClass credentials.
+        """
+        if not _download_host_allowed(url, self.config.base_url):
+            raise TronClassError(
+                "download_file only fetches TronClass and institution storage links. "
+                "Set TRONCLASS_DOWNLOAD_HOSTS to allow other hosts."
+            )
+        parts = urlsplit(url)
+        base_host = (urlsplit(self.config.base_url).hostname or "").lower()
+        if (parts.hostname or "").lower() == base_host:
+            path = parts.path + (f"?{parts.query}" if parts.query else "")
+            if not parts.path.startswith("/api/") or ".." in path or "%2e" in path.lower():
+                raise TronClassError("Links on the TronClass host must point at an /api/... file URL.")
+            return self._download_api_path(path)
+        # Follow redirects by hand so every hop is re-checked against the allowed hosts;
+        # an open redirect on an allowed host must not lead to arbitrary or internal addresses.
+        current = url
+        for _ in range(5):
+            response = requests.get(
+                current,
+                timeout=self.config.request_timeout,
+                verify=self.config.verify_tls,
+                allow_redirects=False,
+            )
+            if response.status_code not in (301, 302, 303, 307, 308):
+                return self._download_result(response, fallback_name=Path(unquote(urlsplit(current).path)).name or None)
+            current = urljoin(current, response.headers.get("Location", ""))
+            if not _download_host_allowed(current, self.config.base_url):
+                raise TronClassError(f"Refusing to follow a redirect to a host that is not allowed: {urlsplit(current).hostname}")
+        raise TronClassError("Too many redirects while downloading the link.")
+
+    def _download_api_path(self, path: str) -> dict[str, Any]:
         self._ensure_logged_in()
         response = self._request_once("GET", path, allow_redirects=False)
         if response.status_code == 401:
             self._ensure_logged_in(force=True)
             response = self._request_once("GET", path, allow_redirects=False)
+        fallback_name = None
         if response.status_code in (301, 302, 303, 307, 308):
             # Blobs usually redirect to signed storage URLs; fetch those without the
             # TronClass session headers so the session ID is not sent to another host.
             location = urljoin(self.config.base_url + "/", response.headers.get("Location", ""))
+            fallback_name = Path(unquote(urlsplit(location).path)).name or None
             response = requests.get(
                 location,
                 timeout=self.config.request_timeout,
                 verify=self.config.verify_tls,
             )
+        return self._download_result(response, fallback_name=fallback_name)
+
+    @staticmethod
+    def _download_result(response: requests.Response, *, fallback_name: Optional[str] = None) -> dict[str, Any]:
         if not response.ok:
             return {
                 "ok": False,
                 "status": response.status_code,
-                "text": response.text[:1000],
+                "text": _html_to_text(response.text or "")[:1000],
             }
+        declared = response.headers.get("Content-Length")
+        if declared and declared.isdigit() and int(declared) > _MAX_DOWNLOAD_BYTES:
+            raise TronClassError(f"File is {declared} bytes; the download limit is {_MAX_DOWNLOAD_BYTES} bytes.")
         content = response.content
         if len(content) > _MAX_DOWNLOAD_BYTES:
             raise TronClassError(
                 f"File is {len(content)} bytes; the download limit is {_MAX_DOWNLOAD_BYTES} bytes."
             )
-        return {
+        result = {
             "ok": True,
-            "name": _filename_from_disposition(response.headers.get("Content-Disposition", "")),
+            "name": _filename_from_disposition(response.headers.get("Content-Disposition", "")) or fallback_name,
             "content_type": response.headers.get("Content-Type", "application/octet-stream"),
             "content": content,
         }
+        return result
 
     def request(
         self,
@@ -510,25 +625,38 @@ class TronClassClient:
 
     @staticmethod
     def _normalize_response(response: requests.Response) -> dict[str, Any]:
+        # Response headers are deliberately not returned: Set-Cookie and X-SESSION-ID carry the
+        # live session token, and nothing else in them is useful to a model.
         content_type = response.headers.get("Content-Type", "")
         result: dict[str, Any] = {
             "status": response.status_code,
             "ok": response.ok,
             "content_type": content_type,
-            "headers": {
-                key: value
-                for key, value in response.headers.items()
-                if key.lower() in _SAFE_HEADER_KEYS
-            },
         }
-        if "application/json" in content_type:
+        if "json" in content_type.lower():
             try:
                 result["data"] = response.json()
+                return result
             except ValueError:
-                result["text"] = response.text
+                pass
+        if _is_textual(content_type) or not content_type:
+            text = response.text
+            if not response.ok:
+                # Error pages are HTML boilerplate; keep the readable part only.
+                text = _html_to_text(text)[:_ERROR_TEXT_CHARS]
+            result["text"] = text
         else:
-            result["text"] = response.text
+            content = getattr(response, "content", b"") or b""
+            result["size"] = len(content)
+            result["note"] = (
+                "Binary response not shown. Use download_file (upload_id, reference_id or url) to read files."
+            )
         return result
+
+
+# ---------------------------------------------------------------------------
+# Catalog helpers
+# ---------------------------------------------------------------------------
 
 
 def _flatten_catalog() -> list[dict[str, Any]]:
@@ -591,6 +719,11 @@ def _catalog_group_summary() -> list[dict[str, Any]]:
     return summary
 
 
+# ---------------------------------------------------------------------------
+# Response shaping helpers
+# ---------------------------------------------------------------------------
+
+
 def _compact_result(result: dict[str, Any], collection_key: Optional[str] = None) -> dict[str, Any]:
     compact = {
         "status": result.get("status"),
@@ -625,6 +758,84 @@ def _compact_result(result: dict[str, Any], collection_key: Optional[str] = None
     return compact
 
 
+def _html_to_text(value: Any, max_chars: Optional[int] = None) -> str:
+    """Turn a TronClass rich-text field into readable plain text."""
+    if not value:
+        return ""
+    text = str(value)
+    text = re.sub(r"(?is)<(script|style)\b.*?</\1>", "", text)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)<li\b[^>]*>", "\n- ", text)
+    text = re.sub(r"(?i)</(p|div|h[1-6]|tr|ol|ul|blockquote|pre)>", "\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text).replace("\xa0", " ")
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if max_chars is not None and len(text) > max_chars:
+        text = text[:max_chars].rstrip() + f"… [{len(text) - max_chars} more chars]"
+    return text
+
+
+def _page(items: list[Any], offset: int, limit: int) -> dict[str, Any]:
+    offset = max(0, int(offset))
+    limit = max(1, int(limit))
+    window = items[offset : offset + limit]
+    has_more = offset + len(window) < len(items)
+    return {
+        "total": len(items),
+        "offset": offset,
+        "count": len(window),
+        "has_more": has_more,
+        "next_offset": offset + len(window) if has_more else None,
+        "items": window,
+    }
+
+
+def _parse_time(value: Any) -> Optional[datetime]:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _local_time(value: Any) -> Optional[str]:
+    parsed = _parse_time(value)
+    return parsed.astimezone(_LOCAL_TZ).strftime("%Y-%m-%d %H:%M") if parsed else None
+
+
+def _parse_date(value: Any) -> Optional[date]:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value[:10])
+    except ValueError:
+        return None
+
+
+def _name(value: Any) -> Optional[str]:
+    return value.get("name") if isinstance(value, dict) else None
+
+
+def _file_refs(uploads: Any) -> list[dict[str, Any]]:
+    """Minimal file descriptors with the exact arguments download_file expects."""
+    files = []
+    for upload in uploads or []:
+        if not isinstance(upload, dict):
+            continue
+        entry: dict[str, Any] = {"name": upload.get("name"), "type": upload.get("type"), "size": upload.get("size")}
+        if upload.get("reference_id"):
+            entry["download_file_args"] = {"reference_id": upload["reference_id"]}
+        elif upload.get("id"):
+            entry["download_file_args"] = {"upload_id": upload["id"]}
+        files.append(entry)
+    return files
+
+
 def _filename_from_disposition(disposition: str) -> Optional[str]:
     match = re.search(r"filename\*=(?:UTF-8'')?([^;]+)", disposition, re.IGNORECASE)
     if match:
@@ -642,24 +853,215 @@ def _collect_uploads(data: Any, found: Optional[dict[Any, dict[str, Any]]] = Non
             if key in ("uploads", "attachments") and isinstance(value, list):
                 for item in value:
                     if isinstance(item, dict) and ("id" in item or "reference_id" in item):
-                        found.setdefault(
-                            (item.get("id"), item.get("reference_id")),
-                            {
-                                "upload_id": item.get("id"),
-                                "reference_id": item.get("reference_id"),
-                                "name": item.get("name"),
-                                "size": item.get("size"),
-                                "type": item.get("type"),
-                                "activity_id": data.get("id") if "title" in data else None,
-                                "activity_title": data.get("title"),
-                            },
-                        )
+                        entry = {
+                            "upload_id": item.get("id"),
+                            "reference_id": item.get("reference_id"),
+                            "name": item.get("name"),
+                            "size": item.get("size"),
+                            "type": item.get("type"),
+                            "activity_id": data.get("id") if "title" in data else None,
+                            "activity_title": data.get("title"),
+                        }
+                        # Either id downloads the file; reference_id is preferred when present.
+                        if item.get("reference_id"):
+                            entry["download_file_args"] = {"reference_id": item["reference_id"]}
+                        elif item.get("id"):
+                            entry["download_file_args"] = {"upload_id": item["id"]}
+                        found.setdefault((item.get("id"), item.get("reference_id")), entry)
             else:
                 _collect_uploads(value, found)
     elif isinstance(data, list):
         for item in data:
             _collect_uploads(item, found)
     return list(found.values())
+
+
+def _slim_course(course: dict[str, Any]) -> dict[str, Any]:
+    semester = course.get("semester") or {}
+    return {
+        "id": course.get("id"),
+        "name": course.get("display_name") or course.get("name"),
+        "course_code": course.get("course_code"),
+        "semester_id": semester.get("id") if isinstance(semester, dict) else None,
+        "academic_year": _name(course.get("academic_year")),
+        "instructors": [_name(item) for item in course.get("instructors") or [] if _name(item)],
+        "department": _name(course.get("department")),
+        "start_date": course.get("start_date"),
+        "end_date": course.get("end_date"),
+    }
+
+
+def _select_current_courses(courses: list[dict[str, Any]], today: Optional[date] = None) -> list[dict[str, Any]]:
+    """Courses running today; if none (e.g. between terms), the most recently started term.
+
+    The semesters API marks the wrong term as is_active on FJU, so dates decide instead.
+    """
+    today = today or datetime.now(_LOCAL_TZ).date()
+    current = []
+    for course in courses:
+        start, end = _parse_date(course.get("start_date")), _parse_date(course.get("end_date"))
+        if start and end and start <= today <= end:
+            current.append(course)
+    if current:
+        return current
+    starts = [_parse_date(course.get("start_date")) for course in courses]
+    latest = max((start for start in starts if start), default=None)
+    if latest is None:
+        return list(courses)
+    return [course for course, start in zip(courses, starts) if start == latest]
+
+
+_DUE_TYPES = {"homework", "questionnaire", "forum", "exam", "survey", "vote"}
+
+
+def _slim_activity(activity: dict[str, Any], *, include_details: bool = False, max_description_chars: int = 1500) -> dict[str, Any]:
+    data = activity.get("data") if isinstance(activity.get("data"), dict) else {}
+    slim: dict[str, Any] = {
+        "id": activity.get("id"),
+        "type": activity.get("type"),
+        "title": activity.get("title"),
+        "start_time": activity.get("start_time"),
+        "end_time": activity.get("end_time"),
+        "end_time_local": _local_time(activity.get("end_time")),
+        "is_closed": activity.get("is_closed"),
+        "published": activity.get("published"),
+        "module_id": activity.get("module_id"),
+    }
+    files = _file_refs(activity.get("uploads"))
+    if files:
+        slim["file_count"] = len(files)
+    if activity.get("type") == "exam":
+        slim["submitted"] = bool(activity.get("exam_submissions"))
+    if activity.get("topic_category_id"):
+        slim["forum_category_id"] = activity["topic_category_id"]
+    if include_details:
+        slim["description"] = _html_to_text(data.get("description") or activity.get("description"), max_description_chars)
+        if data.get("link"):
+            slim["link"] = data["link"]
+        if files:
+            slim["files"] = files
+        if activity.get("completion_criterion"):
+            slim["completion_criterion"] = activity["completion_criterion"]
+        if activity.get("score_percentage") not in (None, "0", "0.00"):
+            slim["score_percentage"] = activity.get("score_percentage")
+    return {key: value for key, value in slim.items() if value is not None}
+
+
+def _slim_read(read: dict[str, Any]) -> dict[str, Any]:
+    kind = "exam" if read.get("activity_type") == "exam_activity" else "activity"
+    return {
+        "id": read.get("activity_id"),
+        "kind": kind,
+        "completeness": read.get("completeness"),
+        "last_visited_at": read.get("last_visited_at"),
+    }
+
+
+def _read_key(item_type: Optional[str], item_id: Any) -> tuple[str, Any]:
+    return ("exam" if item_type == "exam" else "activity", item_id)
+
+
+def _slim_bulletin(bulletin: dict[str, Any], max_content_chars: int) -> dict[str, Any]:
+    slim = {
+        "id": bulletin.get("id"),
+        "title": bulletin.get("title"),
+        "created_at": bulletin.get("created_at"),
+        "created_at_local": _local_time(bulletin.get("created_at")),
+        "updated_at": bulletin.get("updated_at"),
+        "author": _name(bulletin.get("created_by")),
+        "content": _html_to_text(bulletin.get("content"), max_content_chars),
+    }
+    files = _file_refs(bulletin.get("uploads"))
+    if files:
+        slim["files"] = files
+    return {key: value for key, value in slim.items() if value is not None}
+
+
+def _role_map(enrollments: Any) -> dict[Any, str]:
+    roles: dict[Any, str] = {}
+    for enrollment in enrollments or []:
+        if isinstance(enrollment, dict) and enrollment.get("user_id") is not None:
+            names = enrollment.get("roles") or []
+            roles[enrollment["user_id"]] = "instructor" if "instructor" in names else (names[0] if names else "")
+    return roles
+
+
+def _slim_post(post: dict[str, Any], roles: dict[Any, str], max_content_chars: int) -> dict[str, Any]:
+    author = post.get("created_by") or {}
+    slim: dict[str, Any] = {
+        "id": post.get("id"),
+        "author": author.get("name"),
+        "author_id": author.get("id"),
+        "created_at": post.get("created_at"),
+        "content": _html_to_text(post.get("content"), max_content_chars),
+        "like_count": post.get("like_count"),
+    }
+    role = roles.get(author.get("id"))
+    if not role and post.get("enrollments"):
+        first = (post.get("enrollments") or [{}])[0]
+        role = "instructor" if "instructor" in (first.get("roles") or []) else None
+    if role:
+        slim["author_role"] = role
+    if post.get("title"):
+        slim["title"] = post["title"]
+    for key in ("reply_count", "unread_reply_count"):
+        if post.get(key) is not None:
+            slim[key] = post[key]
+    files = _file_refs(post.get("uploads"))
+    if files:
+        slim["files"] = files
+    comments = post.get("comments") or []
+    if comments:
+        slim["comments"] = [_slim_post(comment, roles, max_content_chars) for comment in comments if isinstance(comment, dict)]
+    return {key: value for key, value in slim.items() if value is not None}
+
+
+# ---------------------------------------------------------------------------
+# URL resolution
+# ---------------------------------------------------------------------------
+
+_URL_ID_PATTERNS = {
+    "course_id": [r"/course/(\d+)", r"/courses/(\d+)"],
+    "topic_id": [r"topics?/(\d+)"],
+    "forum_category_id": [r"(?:topic-)?categor(?:y|ies)/(\d+)"],
+    "exam_id": [r"exams?/(\d+)"],
+    "upload_id": [r"uploads/(\d+)"],
+    "reference_id": [r"reference/(\d+)"],
+    "activity_id": [
+        r"learning-activity(?:/[a-z-]+)?(?:#|/)+(?:[a-z-]+/)*(\d+)",
+        r"activit(?:y|ies)/(\d+)",
+        r"homework/(\d+)",
+    ],
+}
+
+
+def _parse_tronclass_url(url: str) -> dict[str, Any]:
+    """Pull course/activity/topic/exam/file IDs out of a pasted TronClass link (path, fragment and query)."""
+    parts = urlsplit(url.strip())
+    haystack = f"{parts.path}#{parts.fragment}".lower()
+    found: dict[str, Any] = {}
+    for key, patterns in _URL_ID_PATTERNS.items():
+        for pattern in patterns:
+            match = re.search(pattern, haystack)
+            if match:
+                found[key] = int(match.group(1))
+                break
+    for source in (parts.query, parts.fragment.split("?", 1)[1] if "?" in parts.fragment else ""):
+        for key, values in parse_qs(source).items():
+            normalized = {"activity_id": "activity_id", "course_id": "course_id", "topic_id": "topic_id", "exam_id": "exam_id"}.get(key)
+            if normalized and values and values[0].isdigit():
+                found.setdefault(normalized, int(values[0]))
+    if "activity_id" not in found:
+        # Fallback: a trailing number in the fragment of a course link is usually the activity.
+        match = re.search(r"#.*?/(\d{5,})/?$", f"#{parts.fragment}")
+        if match and int(match.group(1)) not in found.values():
+            found["activity_id"] = int(match.group(1))
+    return {"host": parts.hostname, **found}
+
+
+# ---------------------------------------------------------------------------
+# File content helpers
+# ---------------------------------------------------------------------------
 
 
 def _xml_text(xml: bytes, paragraph_tag: str) -> str:
@@ -669,7 +1071,34 @@ def _xml_text(xml: bytes, paragraph_tag: str) -> str:
     return html.unescape(text).strip()
 
 
-def _extract_text(name: str, content_type: str, content: bytes) -> Optional[str]:
+def _parse_page_spec(spec: Optional[str], total: int, limit: Optional[int] = None) -> list[int]:
+    """Parse "1-3,5" into 1-based page numbers within range."""
+    if not spec:
+        pages = list(range(1, total + 1))
+    else:
+        pages = []
+        for part in spec.replace(" ", "").split(","):
+            if not part:
+                continue
+            if "-" in part:
+                start_text, end_text = part.split("-", 1)
+                start = int(start_text) if start_text else 1
+                end = int(end_text) if end_text else total
+                pages.extend(range(start, end + 1))
+            else:
+                pages.append(int(part))
+        pages = sorted({page for page in pages if 1 <= page <= total})
+    return pages[:limit] if limit else pages
+
+
+def _pptx_slide_names(names: list[str]) -> list[str]:
+    return sorted(
+        (n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
+        key=lambda n: int(re.search(r"\d+", n.rsplit("/", 1)[1]).group()),
+    )
+
+
+def _extract_text(name: str, content_type: str, content: bytes, pages: Optional[str] = None) -> Optional[str]:
     """Best-effort text extraction for common course material formats."""
     suffix = Path(name).suffix.lower()
     if suffix in _TEXT_EXTENSIONS or content_type.startswith("text/"):
@@ -678,29 +1107,167 @@ def _extract_text(name: str, content_type: str, content: bytes) -> Optional[str]
         from pypdf import PdfReader
 
         reader = PdfReader(io.BytesIO(content))
-        pages = [f"--- page {index} ---\n{page.extract_text() or ''}" for index, page in enumerate(reader.pages, 1)]
-        return "\n\n".join(pages)
+        selected = _parse_page_spec(pages, len(reader.pages))
+        return "\n\n".join(f"--- page {index} ---\n{reader.pages[index - 1].extract_text() or ''}" for index in selected)
     if suffix in (".docx", ".pptx", ".xlsx"):
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
             names = archive.namelist()
             if suffix == ".docx":
                 return _xml_text(archive.read("word/document.xml"), "w:p")
             if suffix == ".pptx":
-                slides = sorted(
-                    (n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
-                    key=lambda n: int(re.search(r"\d+", n.rsplit("/", 1)[1]).group()),
-                )
+                slides = _pptx_slide_names(names)
+                selected = _parse_page_spec(pages, len(slides))
                 return "\n\n".join(
-                    f"--- slide {index} ---\n{_xml_text(archive.read(slide), 'a:p')}"
-                    for index, slide in enumerate(slides, 1)
+                    f"--- slide {index} ---\n{_xml_text(archive.read(slides[index - 1]), 'a:p')}"
+                    for index in selected
                 )
             if "xl/sharedStrings.xml" in names:
                 return _xml_text(archive.read("xl/sharedStrings.xml"), "si")
     return None
 
 
-def _json(result: dict[str, Any]) -> str:
-    return json.dumps(result, ensure_ascii=False, indent=2)
+def _cell_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else value
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def _extract_xlsx_rows(content: bytes, *, sheet: Optional[str] = None, max_rows: int = 200) -> dict[str, Any]:
+    """Return each worksheet as rows of cell values (computed values, not formulas)."""
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+    try:
+        sheets = []
+        names = workbook.sheetnames
+        if sheet is not None and sheet not in names:
+            raise TronClassError(f"Sheet {sheet!r} not found. Sheets: {names}")
+        for sheet_name in [sheet] if sheet else names:
+            worksheet = workbook[sheet_name]
+            rows: list[list[Any]] = []
+            seen = 0
+            last_filled = 0  # sheets often carry formatted-but-empty rows at the end
+            for row in worksheet.iter_rows(values_only=True):
+                values = [_cell_value(value) for value in row]
+                while values and values[-1] in (None, ""):
+                    values.pop()
+                seen += 1
+                if values:
+                    last_filled = seen
+                if len(rows) < max_rows:
+                    rows.append(values)
+            rows = rows[:last_filled]
+            sheets.append(
+                {
+                    "name": sheet_name,
+                    "total_rows": last_filled,
+                    "returned_rows": len(rows),
+                    "truncated": last_filled > len(rows),
+                    "rows": rows,
+                }
+            )
+        return {"sheet_names": names, "sheets": sheets}
+    finally:
+        workbook.close()
+
+
+def _pdf_page_count(content: bytes) -> int:
+    from pypdf import PdfReader
+
+    return len(PdfReader(io.BytesIO(content)).pages)
+
+
+def _render_pdf_pages(content: bytes, pages: list[int], *, max_dimension: int = 1600) -> list[tuple[int, bytes]]:
+    """Rasterize PDF pages to JPEG so slides, diagrams and scans are visible."""
+    import pypdfium2 as pdfium
+
+    document = pdfium.PdfDocument(content)
+    rendered = []
+    try:
+        for number in pages:
+            page = document[number - 1]
+            try:
+                width, height = page.get_size()
+                scale = min(2.0, max_dimension / max(width, height, 1))
+                image = page.render(scale=scale).to_pil().convert("RGB")
+                buffer = io.BytesIO()
+                image.save(buffer, "JPEG", quality=80, optimize=True)
+                rendered.append((number, buffer.getvalue()))
+            finally:
+                page.close()
+    finally:
+        document.close()
+    return rendered
+
+
+def _pptx_slide_images(content: bytes, slides: Optional[str], limit: int) -> tuple[list[tuple[int, str, bytes, str]], list[str]]:
+    """Return (slide, media name, bytes, mime) for pictures placed on the chosen slides."""
+    images: list[tuple[int, str, bytes, str]] = []
+    skipped: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        names = archive.namelist()
+        slide_names = _pptx_slide_names(names)
+        for number in _parse_page_spec(slides, len(slide_names)):
+            slide = slide_names[number - 1]
+            rels = f"ppt/slides/_rels/{slide.rsplit('/', 1)[1]}.rels"
+            if rels not in names:
+                continue
+            for target in re.findall(r'Target="\.\./media/([^"]+)"', archive.read(rels).decode("utf-8", "replace")):
+                mime = _IMAGE_TYPES.get(Path(target).suffix.lower())
+                if not mime:
+                    skipped.append(f"slide {number}: {target} (format cannot be displayed)")
+                    continue
+                if len(images) >= limit:
+                    skipped.append(f"slide {number}: {target} (image limit reached)")
+                    continue
+                images.append((number, target, archive.read(f"ppt/media/{target}"), mime))
+    return images, skipped
+
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
+
+
+def _max_output_chars() -> int:
+    try:
+        return int(os.getenv("TRONCLASS_MAX_OUTPUT_CHARS", _DEFAULT_MAX_OUTPUT_CHARS))
+    except ValueError:
+        return _DEFAULT_MAX_OUTPUT_CHARS
+
+
+def _json(result: Any) -> str:
+    """Serialize a tool result, refusing to let a client cut it off silently.
+
+    Clients such as claude.ai truncate tool output around 100k characters without saying so.
+    Oversized results are replaced by an explicit, valid-JSON notice with a preview.
+    """
+    text = json.dumps(result, ensure_ascii=False, indent=1)
+    limit = _max_output_chars()
+    if len(text) <= limit:
+        return text
+    compact = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    if len(compact) <= limit:
+        return compact
+    preview_chars = max(1000, limit - 2000)
+    return json.dumps(
+        {
+            "ok": result.get("ok") if isinstance(result, dict) else None,
+            "output_truncated": True,
+            "total_chars": len(compact),
+            "returned_chars": preview_chars,
+            "note": (
+                "Result too large for one response. Narrow it: use offset/limit, a smaller page, "
+                "a filter, or a slimmer tool. The preview below is cut mid-JSON."
+            ),
+            "preview": compact[:preview_chars],
+        },
+        ensure_ascii=False,
+    )
 
 
 def _item_path(base_path: str, item_id: int | str) -> str:
@@ -722,46 +1289,146 @@ def _tool_call(
     return _json(_compact_result(result, compact_key))
 
 
-def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any) -> "FastMCP":
+def _get_with_retry(client: TronClassClient, path: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """GET that retries once on 404/5xx, which TronClass returns intermittently for valid course lists."""
+    result = client.request("GET", path, params=params)
+    if result.get("status") in (404, 500, 502, 503, 504):
+        time.sleep(1.0)
+        result = client.request("GET", path, params=params)
+        result["retried"] = True
+    return result
+
+
+def _error(result: dict[str, Any], path: str, hint: str = "") -> dict[str, Any]:
+    message = None
+    if isinstance(result.get("data"), dict):
+        message = result["data"].get("message")
+    error = {
+        "ok": False,
+        "status": result.get("status"),
+        "path": path,
+        "message": message or (result.get("text") or "")[:500] or None,
+    }
+    if result.get("retried"):
+        error["retried"] = True
+    if hint:
+        error["hint"] = hint
+    return {key: value for key, value in error.items() if value is not None}
+
+
+def _resolve_toolset(toolset: Optional[str]) -> str:
+    value = (toolset or os.getenv("TRONCLASS_TOOLSET") or DEFAULT_TOOLSET).strip().lower()
+    if value not in _TOOLSET_RANK:
+        raise TronClassError(f"TRONCLASS_TOOLSET must be one of {', '.join(TOOLSETS)}; got {value!r}.")
+    return value
+
+
+def _raw_write_allowed(method: str, path: str, toolset: str) -> bool:
+    if toolset == "all":
+        return True
+    rules = os.getenv("TRONCLASS_RAW_API_WRITE_ALLOW", "")
+    target = f"{method.upper()} {path.split('?', 1)[0]}"
+    for rule in (item.strip() for item in rules.split(",")):
+        if rule and fnmatch.fnmatchcase(target, rule):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# MCP server
+# ---------------------------------------------------------------------------
+
+
+def create_mcp_server(
+    client: Optional[TronClassClient] = None,
+    *,
+    toolset: Optional[str] = None,
+    **settings: Any,
+) -> "FastMCP":
+    """Build the MCP server.
+
+    toolset (or TRONCLASS_TOOLSET) decides which tools exist:
+      read    - read-only tools; raw_api is GET-only.
+      student - read + what a student account can do: upload/submit homework, peer review,
+                notes, personal calendar events, mark read. (default)
+      all     - adds instructor/admin tools (create/delete activities, exams, bulletins,
+                resource groups, timetables) and unrestricted raw_api methods.
+    """
     if not _MCP_SERVER_AVAILABLE:
         raise ImportError(
-            "MCP server requires the 'mcp' package. Install with: pip install -e ."
+            "MCP server requires the 'mcp' package. Install dependencies with: uv sync"
         )
+    active_toolset = _resolve_toolset(toolset)
 
     mcp = FastMCP(
         "tronclass",
         instructions=(
-            "Authenticated TronClass MCP server for FJU. "
-            "Use endpoint_catalog and endpoint_groups to explore discovered API families. "
-            "Use raw_api for arbitrary /api calls. "
-            "High-level tools cover todos, courses, activities, homework, exams, questionnaires, submissions, notes, grades, bulletins, resources, entries, and calendar workflows."
+            "Authenticated TronClass (FJU eLearn) MCP server, acting as the configured student. "
+            "Start with list_due (what is due soon), list_my_courses (current semester), "
+            "list_course_activities (slim; include_details for descriptions), list_course_bulletins, "
+            "list_forum_categories / list_forum_topics / get_forum_topic, and download_file. "
+            "Paste a TronClass link into resolve_url to get its course/activity IDs. "
+            "Times ending in Z are UTC; *_local fields are Taiwan time (UTC+8). "
+            "Use raw_api only when no named tool covers the endpoint."
         ),
         **settings,
     )
     tron = client or TronClassClient()
 
-    @mcp.tool()
+    def tool(tier: str = "read") -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        def register(fn: Callable[..., Any]) -> Callable[..., Any]:
+            if _TOOLSET_RANK[tier] <= _TOOLSET_RANK[active_toolset]:
+                return mcp.tool()(fn)
+            return fn
+
+        return register
+
+    def fetch_courses() -> list[dict[str, Any]]:
+        result = tron.request("GET", "/api/my-courses")
+        if not result.get("ok"):
+            raise TronClassError(f"Could not list courses: HTTP {result.get('status')}")
+        return (result.get("data") or {}).get("courses") or []
+
+    def resolve_course_ids(course_ids: Optional[list[int]]) -> tuple[list[int], dict[Any, str]]:
+        courses = fetch_courses()
+        names = {course.get("id"): course.get("display_name") or course.get("name") for course in courses}
+        if course_ids:
+            return list(course_ids), names
+        return [course.get("id") for course in _select_current_courses(courses)], names
+
+    # ----- server and discovery -------------------------------------------------
+
+    @tool()
     def server_info() -> str:
-        """Return server metadata and configuration status."""
+        """Return server version, changelog, toolset and configuration status."""
         config = tron.config
         return _json(
             {
                 "server": "tronclass",
+                "version": __version__,
+                "changelog": _CHANGELOG[:3],
+                "toolset": active_toolset,
+                "tool_count": len(mcp._tool_manager.list_tools()),
+                "raw_api_writes": "allowed"
+                if active_toolset == "all"
+                else ("allow-list" if os.getenv("TRONCLASS_RAW_API_WRITE_ALLOW") else "blocked (GET only)"),
                 "base_url": config.base_url,
                 "credentials_configured": bool(config.username and config.password),
                 "verify_tls": config.verify_tls,
-                "api_count": TRONCLASS_API_COUNT,
-                "method_count": TRONCLASS_METHOD_COUNT,
-                "endpoint_groups": sorted(TRONCLASS_API_GROUPS.keys()),
+                "endpoint_catalog": {
+                    "api_count": TRONCLASS_API_COUNT,
+                    "group_count": len(TRONCLASS_API_GROUPS),
+                    "note": "Use endpoint_groups / endpoint_catalog to browse.",
+                },
             }
         )
 
-    @mcp.tool()
+    @tool()
     def auth_status() -> str:
         """Log in if needed and return the current authenticated session summary."""
         return _json(tron.auth_status())
 
-    @mcp.tool()
+    @tool()
     def endpoint_catalog(
         search: Optional[str] = None,
         group: Optional[str] = None,
@@ -771,13 +1438,13 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
         """Browse the frontend-discovered TronClass API endpoint catalog."""
         return _json(_catalog_search(search=search, group=group, method=method, limit=limit))
 
-    @mcp.tool()
+    @tool()
     def endpoint_groups(limit: int = _DEFAULT_GROUP_LIMIT) -> str:
         """Summarize discovered endpoint groups with counts and supported methods."""
         groups = _catalog_group_summary()[:limit]
         return _json({"group_count": len(groups), "groups": groups})
 
-    @mcp.tool()
+    @tool()
     def raw_api(
         path: str,
         method: str = "GET",
@@ -785,106 +1452,430 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
         json_body: Optional[dict[str, Any]] = None,
         form_body: Optional[dict[str, Any]] = None,
     ) -> str:
-        """Call an arbitrary authenticated TronClass /api endpoint."""
+        """Call an authenticated TronClass /api endpoint that no named tool covers.
+
+        GET only unless the server runs with TRONCLASS_TOOLSET=all or the method+path matches
+        TRONCLASS_RAW_API_WRITE_ALLOW. Binary responses are not decoded; use download_file.
+        """
+        method = method.upper().strip()
+        if ".." in path or "%2e" in path.lower():
+            raise TronClassError("raw_api paths may not contain '..'.")
+        if method != "GET" and not _raw_write_allowed(method, path, active_toolset):
+            raise TronClassError(
+                f"raw_api is read-only on this server ({method} {path} refused). "
+                "Use a named tool, or ask the server owner to allow it via TRONCLASS_RAW_API_WRITE_ALLOW "
+                "(e.g. 'POST /api/topics/*/replies') or TRONCLASS_TOOLSET=all."
+            )
+        return _json(tron.request(method, path, params=params, json_body=json_body, form_body=form_body))
+
+    @tool()
+    def resolve_url(url: str) -> str:
+        """Turn a pasted TronClass link into IDs (course, activity, forum topic, exam, file) and look them up."""
+        parsed = _parse_tronclass_url(url)
+        resolved: dict[str, Any] = {}
+        if parsed.get("activity_id"):
+            result = tron.request("GET", _item_path("/api/activities", parsed["activity_id"]))
+            if result.get("ok") and isinstance(result.get("data"), dict):
+                activity = result["data"]
+                resolved["activity"] = _slim_activity(activity)
+                parsed.setdefault("course_id", activity.get("course_id"))
+            else:
+                resolved["activity_error"] = _error(result, f"/api/activities/{parsed['activity_id']}")
+        if parsed.get("topic_id"):
+            result = tron.request("GET", _item_path("/api/topics", parsed["topic_id"]))
+            if result.get("ok") and isinstance(result.get("data"), dict):
+                topic = result["data"]
+                resolved["topic"] = {
+                    "id": topic.get("id"),
+                    "title": topic.get("title"),
+                    "forum_category_id": topic.get("category_id"),
+                    "activity_id": topic.get("activity_id"),
+                    "reply_count": topic.get("reply_count"),
+                }
+            else:
+                resolved["topic_error"] = _error(result, f"/api/topics/{parsed['topic_id']}")
+        if parsed.get("course_id"):
+            result = tron.request("GET", _item_path("/api/courses", parsed["course_id"]))
+            if result.get("ok") and isinstance(result.get("data"), dict):
+                resolved["course"] = _slim_course(result["data"])
+            else:
+                resolved["course_error"] = _error(result, f"/api/courses/{parsed['course_id']}")
+        next_tools = []
+        if parsed.get("activity_id"):
+            next_tools += ["get_activity", "list_activity_files"]
+        if parsed.get("topic_id"):
+            next_tools.append("get_forum_topic")
+        if parsed.get("forum_category_id"):
+            next_tools.append("list_forum_topics")
+        if parsed.get("course_id"):
+            next_tools += ["list_course_activities", "list_course_bulletins"]
+        if parsed.get("upload_id") or parsed.get("reference_id"):
+            next_tools.append("download_file")
+        return _json({"ok": bool(len(parsed) > 1), "parsed": parsed, "resolved": resolved, "next_tools": next_tools})
+
+    # ----- courses, todos, due dates ----------------------------------------------
+
+    @tool()
+    def list_todos(exclude_course_ids: Optional[list[int]] = None) -> str:
+        """Return TronClass' own todo list (mostly unsubmitted homework). For forums, questionnaires and exams as well, use list_due."""
+        result = tron.request("GET", "/api/todos")
+        if not result.get("ok"):
+            return _json(_error(result, "/api/todos"))
+        excluded = set(exclude_course_ids or [])
+        items = []
+        for todo in (result.get("data") or {}).get("todo_list") or []:
+            if todo.get("course_id") in excluded:
+                continue
+            item = {
+                "id": todo.get("id"),
+                "type": todo.get("type"),
+                "title": todo.get("title"),
+                "course_id": todo.get("course_id"),
+                "course_name": todo.get("course_name"),
+                "start_time": todo.get("start_time"),
+                "end_time": todo.get("end_time"),
+                "end_time_local": _local_time(todo.get("end_time")),
+                "is_locked": todo.get("is_locked"),
+            }
+            if todo.get("not_scored_num"):
+                item["peer_reviews_pending"] = todo["not_scored_num"]
+            items.append(item)
+        items.sort(key=lambda item: item.get("end_time") or "9999")
+        return _json({"ok": True, "count": len(items), "items": items})
+
+    @tool()
+    def list_due(
+        days: int = 14,
+        course_ids: Optional[list[int]] = None,
+        exclude_course_ids: Optional[list[int]] = None,
+        include_undated: bool = False,
+        include_done: bool = False,
+    ) -> str:
+        """What is due in the next `days` days across current-semester courses.
+
+        Merges TronClass' todo list with each course's homework, questionnaires, forums and exams
+        (the todo list alone misses forums, questionnaires and exams). status is one of:
+        todo (on TronClass' todo list), overdue (still on the todo list after its deadline),
+        partial (opened but not completed), open (no completion record), done.
+        Forums and questionnaires often have no deadline: those published in the last `days` days
+        that you have not completed are listed separately under undated_open. include_undated lists
+        every undated item regardless of age (this includes standing boards such as feedback forums).
+        """
+        now = datetime.now(timezone.utc)
+        horizon = now + timedelta(days=max(0, days))
+        recent = now - timedelta(days=max(0, days))
+        ids, names = resolve_course_ids(course_ids)
+        excluded = set(exclude_course_ids or [])
+        ids = [course_id for course_id in ids if course_id not in excluded]
+
+        todos_result = tron.request("GET", "/api/todos")
+        todos = ((todos_result.get("data") or {}).get("todo_list") or []) if todos_result.get("ok") else []
+        todo_index = {(todo.get("type"), todo.get("id")): todo for todo in todos}
+
+        def load(course_id: int) -> dict[str, Any]:
+            activities = _get_with_retry(tron, f"/api/courses/{course_id}/activities")
+            exams = tron.request("GET", f"/api/courses/{course_id}/exams")
+            reads = tron.request("GET", f"/api/course/{course_id}/activity-reads-for-user")
+            return {"course_id": course_id, "activities": activities, "exams": exams, "reads": reads}
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            loaded = list(pool.map(load, ids))
+
+        warnings = []
+        if not todos_result.get("ok"):
+            warnings.append(_error(todos_result, "/api/todos"))
+        items: dict[tuple[Any, Any], dict[str, Any]] = {}
+        undated: dict[tuple[Any, Any], dict[str, Any]] = {}
+
+        def entry_for(course_id: Any, course_name: Any, source: dict[str, Any], item_type: Any, status: str) -> dict[str, Any]:
+            entry = {
+                "course_id": course_id,
+                "course_name": course_name,
+                "id": source.get("id"),
+                "type": item_type,
+                "title": source.get("title"),
+                "end_time": source.get("end_time"),
+                "end_time_local": _local_time(source.get("end_time")),
+                "status": status,
+            }
+            todo = todo_index.get((item_type, source.get("id")))
+            if todo and todo.get("not_scored_num"):
+                entry["peer_reviews_pending"] = todo["not_scored_num"]
+            return {key: value for key, value in entry.items() if value is not None}
+
+        def consider(course_id: int, activity: dict[str, Any], reads: dict[tuple[str, Any], dict[str, Any]]) -> None:
+            item_type = activity.get("type")
+            if item_type not in _DUE_TYPES:
+                return
+            key = (item_type, activity.get("id"))
+            on_todo_list = key in todo_index
+            if on_todo_list and todo_index[key].get("end_time"):
+                # The todo carries the deadline of the pending step (e.g. the peer-review period),
+                # which can be later than the activity's own submission deadline.
+                activity = activity | {"end_time": todo_index[key]["end_time"]}
+            read = reads.get(_read_key(item_type, activity.get("id")))
+            if on_todo_list:
+                status = "todo"
+            elif item_type == "exam" and activity.get("exam_submissions"):
+                status = "done"
+            elif read and read.get("completeness") == "full":
+                status = "done"
+            elif read and read.get("completeness") == "part":
+                status = "partial"
+            else:
+                status = "open"
+            if status == "done" and not include_done:
+                return
+            end = _parse_time(activity.get("end_time"))
+            if end is None:
+                if activity.get("is_closed") or activity.get("is_started") is False:
+                    return
+                entry = entry_for(course_id, names.get(course_id), activity, item_type, status)
+                if include_undated:
+                    items[key] = entry
+                    return
+                data = activity.get("data") if isinstance(activity.get("data"), dict) else {}
+                published = _parse_time(data.get("publish_time") or activity.get("created_at"))
+                if published and published >= recent and status != "done":
+                    entry["published_local"] = _local_time(data.get("publish_time") or activity.get("created_at"))
+                    undated[key] = entry
+                return
+            if end < now:
+                if on_todo_list:
+                    items[key] = entry_for(course_id, names.get(course_id), activity, item_type, "overdue")
+                return
+            if end <= horizon:
+                items[key] = entry_for(course_id, names.get(course_id), activity, item_type, status)
+
+        for loaded_course in loaded:
+            course_id = loaded_course["course_id"]
+            reads = {}
+            if loaded_course["reads"].get("ok"):
+                for read in (loaded_course["reads"].get("data") or {}).get("activity_reads") or []:
+                    slim = _slim_read(read)
+                    reads[(slim["kind"], slim["id"])] = slim
+            else:
+                warnings.append({"course_id": course_id, **_error(loaded_course["reads"], f"/api/course/{course_id}/activity-reads-for-user")})
+            for key in ("activities", "exams"):
+                result = loaded_course[key]
+                if not result.get("ok"):
+                    warnings.append({"course_id": course_id, **_error(result, f"/api/courses/{course_id}/{key}")})
+                    continue
+                for activity in (result.get("data") or {}).get(key) or []:
+                    consider(course_id, activity | {"type": "exam"} if key == "exams" else activity, reads)
+
+        # Todo items the per-course lists did not cover (e.g. a course outside the current term).
+        for todo in todos:
+            key = (todo.get("type"), todo.get("id"))
+            if key in items or key in undated or todo.get("course_id") in excluded:
+                continue
+            if course_ids and todo.get("course_id") not in course_ids:
+                continue
+            end = _parse_time(todo.get("end_time"))
+            if end is None:
+                if include_undated:
+                    items[key] = entry_for(todo.get("course_id"), todo.get("course_name"), todo, todo.get("type"), "todo")
+                continue
+            if end <= horizon:
+                status = "overdue" if end < now else "todo"
+                items[key] = entry_for(todo.get("course_id"), todo.get("course_name"), todo, todo.get("type"), status)
+
+        ordered = sorted(items.values(), key=lambda item: item.get("end_time") or "9999")
+        undated_list = sorted(undated.values(), key=lambda item: item.get("published_local") or "", reverse=True)
         return _json(
-            tron.request(method, path, params=params, json_body=json_body, form_body=form_body)
+            {
+                "ok": True,
+                "now_local": now.astimezone(_LOCAL_TZ).strftime("%Y-%m-%d %H:%M"),
+                "window_days": days,
+                "courses_checked": len(ids),
+                "count": len(ordered),
+                "items": ordered,
+                "undated_open": undated_list or None,
+                "warnings": warnings or None,
+            }
         )
 
-    @mcp.tool()
-    def list_todos() -> str:
-        """Return the authenticated user's todo list."""
-        return _tool_call(tron, "GET", "/api/todos", compact_key="todo_list")
+    @tool()
+    def list_my_courses(all_semesters: bool = False, semester_id: Optional[int] = None) -> str:
+        """List your courses, by default only the current semester (courses running today).
 
-    @mcp.tool()
-    def list_my_courses() -> str:
-        """Return the authenticated user's course list."""
-        return _tool_call(tron, "GET", "/api/my-courses", compact_key="courses")
+        all_semesters=True returns every enrolled course; semester_id filters to one term.
+        """
+        courses = fetch_courses()
+        if semester_id is not None:
+            selected = [course for course in courses if (course.get("semester") or {}).get("id") == semester_id]
+            scope = f"semester_id={semester_id}"
+        elif all_semesters:
+            selected = courses
+            scope = "all semesters"
+        else:
+            selected = _select_current_courses(courses)
+            scope = "current semester (start_date <= today <= end_date)"
+        return _json(
+            {
+                "ok": True,
+                "scope": scope,
+                "count": len(selected),
+                "total_enrolled": len(courses),
+                "courses": [_slim_course(course) for course in selected],
+            }
+        )
 
-    @mcp.tool()
+    @tool("all")
     def list_courses_page(page: int = 1, body: Optional[dict[str, Any]] = None) -> str:
-        """Query the paginated /api/courses endpoint with an optional body payload."""
+        """Query the paginated /api/courses search (admin/instructor) with an optional body payload."""
         payload = dict(body or {})
         payload.setdefault("page", page)
         return _tool_call(tron, "POST", "/api/courses", body=payload)
 
-    @mcp.tool()
+    @tool()
     def get_course(course_id: int) -> str:
-        """Fetch a course by ID from /api/course/{id}."""
+        """Fetch a course by ID (modules/syllabus, instructors, dates)."""
         return _tool_call(tron, "GET", _item_path("/api/course", course_id))
 
-    @mcp.tool()
+    @tool()
     def list_recently_visited_courses() -> str:
         """Return recently visited courses for the authenticated user."""
         return _tool_call(tron, "GET", "/api/user/recently-visited-courses", compact_key="visited_courses")
 
-    @mcp.tool()
+    @tool()
     def list_semesters() -> str:
-        """Return semester metadata visible to the authenticated user."""
+        """Return semester metadata. Note: is_active is unreliable on FJU; list_my_courses picks the current term by dates."""
         return _tool_call(tron, "GET", "/api/my-semesters", compact_key="semesters")
 
-    @mcp.tool()
+    # ----- calendar ---------------------------------------------------------------
+
+    @tool()
     def list_calendar_events(params: Optional[dict[str, Any]] = None) -> str:
-        """Return calendar events for the authenticated user."""
+        """Return personal calendar events. TronClass does not expose the class timetable to students; use list_due for deadlines."""
         return _tool_call(tron, "GET", "/api/calendar-events", params=params, compact_key="events")
 
-    @mcp.tool()
+    @tool("student")
     def create_calendar_event(body: dict[str, Any]) -> str:
-        """Create a calendar event via /api/calendar-events."""
+        """Create a personal calendar event via /api/calendar-events."""
         return _tool_call(tron, "POST", "/api/calendar-events", body=body)
 
-    @mcp.tool()
+    @tool("student")
     def update_calendar_event(event_id: int, body: dict[str, Any]) -> str:
-        """Update a calendar event by ID."""
+        """Update a personal calendar event by ID."""
         return _tool_call(tron, "PUT", _item_path("/api/calendar-events", event_id), body=body)
 
-    @mcp.tool()
+    @tool("student")
     def delete_calendar_event(event_id: int) -> str:
-        """Delete a calendar event by ID."""
+        """Delete a personal calendar event by ID."""
         return _tool_call(tron, "DELETE", _item_path("/api/calendar-events", event_id))
 
-    @mcp.tool()
+    @tool("all")
     def list_calendar_timetables(params: Optional[dict[str, Any]] = None) -> str:
-        """List calendar timetables."""
+        """List calendar timetables (returns 404 for FJU student accounts)."""
         return _tool_call(tron, "GET", "/api/calendar-timetables", params=params)
 
-    @mcp.tool()
+    @tool("all")
     def create_calendar_timetable(body: dict[str, Any]) -> str:
         """Create a calendar timetable."""
         return _tool_call(tron, "POST", "/api/calendar-timetables", body=body)
 
-    @mcp.tool()
+    @tool("all")
     def update_calendar_timetable(timetable_id: int, body: dict[str, Any]) -> str:
         """Update a calendar timetable by ID."""
         return _tool_call(tron, "PUT", _item_path("/api/calendar-timetables", timetable_id), body=body)
 
-    @mcp.tool()
-    def list_course_activities(course_id: int, extra_params: Optional[dict[str, Any]] = None) -> str:
-        """List activities for a course."""
-        return _tool_call(tron, "GET", f"/api/courses/{course_id}/activities", params=extra_params)
+    # ----- activities -------------------------------------------------------------
 
-    @mcp.tool()
+    @tool()
+    def list_course_activities(
+        course_id: int,
+        types: Optional[list[str]] = None,
+        include_exams: bool = True,
+        include_details: bool = False,
+        include_read_status: bool = False,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> str:
+        """List a course's activities, slim by default (id, type, title, dates, file count).
+
+        Exams live in a separate TronClass list and are merged in (type "exam"; their IDs are exam IDs,
+        not activity IDs). types filters, e.g. ["homework", "forum", "material", "exam"].
+        include_details adds plain-text descriptions, links and files; include_read_status adds
+        your completeness (full/part) per item. Paginate with offset/limit.
+        The `id` of a non-exam item is the activity_id used by get_activity, list_activity_files and
+        submit_homework_uploads; forum items carry forum_category_id for list_forum_topics.
+        """
+        path = f"/api/courses/{course_id}/activities"
+        result = _get_with_retry(tron, path)
+        if not result.get("ok"):
+            return _json(
+                _error(
+                    result,
+                    path,
+                    "TronClass has intermittently answered 404 for valid courses. Check the id with "
+                    "list_my_courses (all_semesters=True for old terms) and retry later.",
+                )
+            )
+        activities = list((result.get("data") or {}).get("activities") or [])
+        warnings = []
+        if include_exams and (not types or "exam" in types):
+            exams = tron.request("GET", f"/api/courses/{course_id}/exams")
+            if exams.get("ok"):
+                activities += [exam | {"type": "exam"} for exam in (exams.get("data") or {}).get("exams") or []]
+            else:
+                warnings.append(_error(exams, f"/api/courses/{course_id}/exams"))
+        if types:
+            wanted = {item.lower() for item in types}
+            activities = [activity for activity in activities if str(activity.get("type")).lower() in wanted]
+        activities.sort(key=lambda item: (item.get("start_time") or item.get("created_at") or "", item.get("id") or 0))
+        slim = [_slim_activity(activity, include_details=include_details) for activity in activities]
+        if include_read_status:
+            reads = tron.request("GET", f"/api/course/{course_id}/activity-reads-for-user")
+            if reads.get("ok"):
+                index = {}
+                for read in (reads.get("data") or {}).get("activity_reads") or []:
+                    item = _slim_read(read)
+                    index[(item["kind"], item["id"])] = item
+                for item in slim:
+                    read = index.get(_read_key(item.get("type"), item.get("id")))
+                    item["completeness"] = read.get("completeness") if read else "none"
+            else:
+                warnings.append(_error(reads, f"/api/course/{course_id}/activity-reads-for-user"))
+        page = _page(slim, offset, limit)
+        counts: dict[str, int] = {}
+        for item in slim:
+            counts[str(item.get("type"))] = counts.get(str(item.get("type")), 0) + 1
+        return _json({"ok": True, "course_id": course_id, "type_counts": counts, **page, "warnings": warnings or None})
+
+    @tool()
     def get_activity(activity_id: int) -> str:
-        """Fetch an activity by ID."""
+        """Fetch one activity's full record by activity ID (any type: homework, material, forum, ...)."""
         return _tool_call(tron, "GET", _item_path("/api/activities", activity_id))
 
-    @mcp.tool()
+    @tool()
+    def list_activity_reads(course_id: int) -> str:
+        """Your read/completion status per activity in a course (completeness: full or part; missing = never opened)."""
+        path = f"/api/course/{course_id}/activity-reads-for-user"
+        result = tron.request("GET", path)
+        if not result.get("ok"):
+            return _json(_error(result, path))
+        reads = [_slim_read(read) for read in (result.get("data") or {}).get("activity_reads") or []]
+        return _json({"ok": True, "course_id": course_id, "count": len(reads), "items": reads})
+
+    @tool("all")
     def create_activity(body: dict[str, Any]) -> str:
-        """Create an activity."""
+        """Create an activity (instructor)."""
         return _tool_call(tron, "POST", "/api/activities/", body=body)
 
-    @mcp.tool()
+    @tool("all")
     def update_activity(activity_id: int, body: dict[str, Any]) -> str:
-        """Update an activity by ID."""
+        """Update an activity by ID (instructor)."""
         return _tool_call(tron, "PUT", _item_path("/api/activities", activity_id), body=body)
 
-    @mcp.tool()
+    @tool("all")
     def delete_activity(activity_id: int) -> str:
-        """Delete an activity by ID."""
+        """Delete an activity by ID (instructor)."""
         return _tool_call(tron, "DELETE", _item_path("/api/activities", activity_id))
 
-    @mcp.tool()
+    @tool("all")
     def check_activity_delete(activity_id: int) -> str:
-        """Check whether an activity can be deleted."""
+        """Check whether an activity can be deleted (instructor)."""
         return _tool_call(
             tron,
             "GET",
@@ -892,9 +1883,9 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
             params={"activity_id": activity_id},
         )
 
-    @mcp.tool()
+    @tool("all")
     def get_activity_dependencies(activity_id: int) -> str:
-        """Inspect whether an activity has dependent records."""
+        """Inspect whether an activity has dependent records (instructor)."""
         return _tool_call(
             tron,
             "GET",
@@ -902,7 +1893,7 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
             params={"activity_id": activity_id},
         )
 
-    @mcp.tool()
+    @tool("student")
     def mark_activity_read(course_id: int, activity_ids: list[int], body: Optional[dict[str, Any]] = None) -> str:
         """Mark one or more course activities as read."""
         payload = {"course_id": course_id, "activity_ids": activity_ids}
@@ -910,62 +1901,193 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
             payload.update(body)
         return _tool_call(tron, "POST", "/api/course/activities-read/", body=payload)
 
-    @mcp.tool()
+    @tool()
     def get_homework(homework_id: int) -> str:
         """Fetch homework details by ID."""
         return _tool_call(tron, "GET", _item_path("/api/homework", homework_id))
 
-    @mcp.tool()
+    @tool("all")
     def update_homework(homework_id: int, body: dict[str, Any]) -> str:
-        """Update homework by ID."""
+        """Update homework by ID (instructor)."""
         return _tool_call(tron, "PUT", _item_path("/api/homework", homework_id), body=body)
 
-    @mcp.tool()
-    def list_exams(params: Optional[dict[str, Any]] = None) -> str:
-        """List exams."""
-        return _tool_call(tron, "GET", "/api/exams/", params=params)
+    @tool()
+    def list_exams(course_id: Optional[int] = None, params: Optional[dict[str, Any]] = None) -> str:
+        """List a course's exams/quizzes (slim) with course_id; without it, the generic /api/exams/ list."""
+        if course_id is None:
+            return _tool_call(tron, "GET", "/api/exams/", params=params)
+        path = f"/api/courses/{course_id}/exams"
+        result = tron.request("GET", path, params=params)
+        if not result.get("ok"):
+            return _json(_error(result, path))
+        exams = [_slim_activity(exam | {"type": "exam"}) for exam in (result.get("data") or {}).get("exams") or []]
+        return _json({"ok": True, "course_id": course_id, "count": len(exams), "items": exams})
 
-    @mcp.tool()
+    @tool("all")
     def create_exam(body: dict[str, Any]) -> str:
-        """Create an exam."""
+        """Create an exam (instructor)."""
         return _tool_call(tron, "POST", "/api/exams/", body=body)
 
-    @mcp.tool()
+    @tool("all")
     def delete_exam(exam_id: int) -> str:
-        """Delete an exam by ID."""
+        """Delete an exam by ID (instructor)."""
         return _tool_call(tron, "DELETE", _item_path("/api/exams", exam_id))
 
-    @mcp.tool()
+    @tool("all")
     def batch_delete_exams(exam_ids: list[int]) -> str:
-        """Delete multiple exams in one request."""
+        """Delete multiple exams in one request (instructor)."""
         return _tool_call(tron, "DELETE", "/api/exams/batch_delete", body={"exam_ids": exam_ids})
 
-    @mcp.tool()
+    @tool()
     def list_questionnaires(params: Optional[dict[str, Any]] = None) -> str:
         """List questionnaires."""
         return _tool_call(tron, "GET", "/api/questionnaires/", params=params)
 
-    @mcp.tool()
+    @tool()
     def list_submissions(params: Optional[dict[str, Any]] = None) -> str:
         """List submissions."""
         return _tool_call(tron, "GET", "/api/submissions/", params=params)
 
-    @mcp.tool()
+    @tool("all")
     def create_submission(body: dict[str, Any]) -> str:
-        """Create a submission."""
+        """Create a raw submission record. Students should use submit_homework_uploads instead."""
         return _tool_call(tron, "POST", "/api/submissions/", body=body)
 
-    @mcp.tool()
+    # ----- bulletins and forums -----------------------------------------------------
+
+    @tool()
+    def list_course_bulletins(
+        course_id: Optional[int] = None,
+        days: Optional[int] = None,
+        offset: int = 0,
+        limit: int = 20,
+        max_content_chars: int = 1500,
+    ) -> str:
+        """Course announcements (公告), newest first, as plain text with attachment download args.
+
+        Without course_id, gathers bulletins from every current-semester course. days limits to
+        bulletins created in the last N days.
+        """
+        if course_id is not None:
+            ids, names = [course_id], {}
+        else:
+            ids, names = resolve_course_ids(None)
+
+        def load(cid: int) -> tuple[int, dict[str, Any]]:
+            return cid, tron.request("GET", f"/api/courses/{cid}/bulletins")
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            loaded = list(pool.map(load, ids))
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days) if days else None
+        bulletins, warnings = [], []
+        for cid, result in loaded:
+            if not result.get("ok"):
+                warnings.append({"course_id": cid, **_error(result, f"/api/courses/{cid}/bulletins")})
+                continue
+            for bulletin in (result.get("data") or {}).get("bulletins") or []:
+                created = _parse_time(bulletin.get("updated_at") or bulletin.get("created_at"))
+                if cutoff and created and created < cutoff:
+                    continue
+                slim = _slim_bulletin(bulletin, max_content_chars)
+                slim["course_id"] = cid
+                if names.get(cid):
+                    slim["course_name"] = names[cid]
+                bulletins.append(slim)
+        bulletins.sort(key=lambda item: item.get("updated_at") or item.get("created_at") or "", reverse=True)
+        return _json({"ok": True, **_page(bulletins, offset, limit), "warnings": warnings or None})
+
+    @tool()
+    def list_forum_categories(course_id: int) -> str:
+        """List a course's discussion boards (討論區): one category per forum activity, with topic IDs and reply counts."""
+        path = f"/api/courses/{course_id}/topic-categories"
+        result = tron.request("GET", path)
+        if not result.get("ok"):
+            return _json(_error(result, path))
+        categories = []
+        for category in (result.get("data") or {}).get("topic_categories") or []:
+            activity = category.get("activity") or {}
+            topics = category.get("topics") or []
+            categories.append(
+                {
+                    "category_id": category.get("id"),
+                    "activity_id": category.get("activity_id") or None,
+                    "title": category.get("title") or "(course discussion board)",
+                    "topic_count": len(topics),
+                    "reply_count": sum(topic.get("reply_count") or 0 for topic in topics),
+                    "topic_ids": [topic.get("id") for topic in topics],
+                    "is_closed": activity.get("is_closed"),
+                    "end_time": activity.get("end_time"),
+                }
+            )
+        return _json({"ok": True, "course_id": course_id, "count": len(categories), "items": categories})
+
+    @tool()
+    def list_forum_topics(category_id: int, page: int = 1, page_size: int = 20, max_content_chars: int = 600) -> str:
+        """List topics (posts) in a forum category with plain-text content and reply/unread counts."""
+        path = f"/api/forum/categories/{category_id}"
+        result = tron.request("GET", path, params={"page": page, "page_size": page_size})
+        if not result.get("ok"):
+            return _json(_error(result, path))
+        data = result.get("data") or {}
+        listing = data.get("result") or {}
+        topics = [_slim_post(topic, {}, max_content_chars) for topic in listing.get("topics") or []]
+        return _json(
+            {
+                "ok": True,
+                "category_id": category_id,
+                "activity_id": data.get("activity_id"),
+                "page": listing.get("page", page),
+                "pages": listing.get("pages"),
+                "total": listing.get("total"),
+                "count": len(topics),
+                "items": topics,
+            }
+        )
+
+    @tool()
+    def get_forum_topic(
+        topic_id: int,
+        reply_offset: int = 0,
+        reply_limit: int = 30,
+        max_content_chars: int = 1500,
+        newest_first: bool = False,
+    ) -> str:
+        """Read a forum topic and a page of its replies as plain text (author, role, time, attachments).
+
+        Replies are paginated with reply_offset/reply_limit; the class roster TronClass attaches is dropped.
+        """
+        path = _item_path("/api/topics", topic_id)
+        result = tron.request("GET", path)
+        if not result.get("ok"):
+            return _json(_error(result, path))
+        topic = result.get("data") or {}
+        roles = _role_map(topic.get("enrollments"))
+        replies = [reply for reply in topic.get("replies") or [] if isinstance(reply, dict)]
+        replies.sort(key=lambda reply: reply.get("created_at") or "", reverse=newest_first)
+        slim_replies = [_slim_post(reply, roles, max_content_chars) for reply in replies]
+        header = _slim_post(topic, roles, max_content_chars * 2)
+        header.update(
+            {
+                "forum_category_id": topic.get("category_id"),
+                "activity_id": topic.get("activity_id"),
+                "is_closed": topic.get("is_closed"),
+            }
+        )
+        return _json({"ok": True, "topic": header, "replies": _page(slim_replies, reply_offset, reply_limit)})
+
+    # ----- peer review --------------------------------------------------------------
+
+    @tool()
     def list_peer_review_todos() -> str:
         """List pending TronClass peer-review / mutual-evaluation todos for the authenticated student."""
         return _json(tron.list_peer_review_todos())
 
-    @mcp.tool()
+    @tool()
     def get_peer_submission(activity_id: int, submitter_id: int) -> str:
         """Fetch a peer submitter's homework submission, including upload/document metadata when visible."""
         return _json(tron.get_peer_submission(activity_id, submitter_id))
 
-    @mcp.tool()
+    @tool("student")
     def submit_peer_review_score(
         activity_id: int,
         submitter_id: int,
@@ -988,7 +2110,9 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
             )
         )
 
-    @mcp.tool()
+    # ----- uploads, files and submission ------------------------------------------
+
+    @tool("student")
     def upload_file(
         file_path: str,
         name: Optional[str] = None,
@@ -1007,7 +2131,7 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
             )
         )
 
-    @mcp.tool()
+    @tool("student")
     def upload_file_content(
         name: str,
         content_base64: str,
@@ -1030,45 +2154,70 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
             )
         )
 
-    @mcp.tool()
+    @tool()
     def list_activity_files(activity_id: int) -> str:
-        """List files attached to an activity (materials, homework instructions). Use download_file to fetch one."""
+        """List files attached to an activity (materials, homework instructions). Pass an entry's download_file_args to download_file."""
         result = tron.request("GET", _item_path("/api/activities", activity_id))
         if not result.get("ok"):
-            return _json(result)
+            return _json(_error(result, f"/api/activities/{activity_id}"))
         files = _collect_uploads(result.get("data"))
         return _json({"ok": True, "activity_id": activity_id, "count": len(files), "files": files})
 
-    @mcp.tool()
-    def list_course_files(course_id: int) -> str:
-        """List files attached to every activity in a course. Use download_file to fetch one."""
+    @tool()
+    def list_course_files(course_id: int, offset: int = 0, limit: int = 100) -> str:
+        """List files attached to every activity in a course. Pass an entry's download_file_args to download_file."""
         path = f"/api/courses/{course_id}/activities"
-        result = tron.request("GET", path)
+        result = _get_with_retry(tron, path)
         if not result.get("ok"):
-            return _json(result)
+            return _json(_error(result, path))
         files = _collect_uploads(result.get("data"))
-        return _json({"ok": True, "course_id": course_id, "source": path, "count": len(files), "files": files})
+        return _json({"ok": True, "course_id": course_id, **_page(files, offset, limit)})
 
-    @mcp.tool()
+    @tool()
     def download_file(
         upload_id: Optional[int] = None,
         reference_id: Optional[int] = None,
-        max_chars: int = 100_000,
-        include_base64: bool = False,
+        url: Optional[str] = None,
+        mode: str = "auto",
+        pages: Optional[str] = None,
+        max_chars: int = 60_000,
+        sheet: Optional[str] = None,
+        max_rows: int = 200,
+        byte_offset: int = 0,
+        byte_length: int = _DEFAULT_BASE64_CHUNK,
         save_to_download_dir: bool = False,
     ):
-        """Fetch a TronClass file by upload_id or reference_id (from list_activity_files / list_course_files).
+        """Fetch a TronClass file; the server downloads the bytes itself (no signed-link fetching needed).
 
-        Text, PDF, DOCX, PPTX and XLSX files come back as extracted text (truncated to max_chars),
-        images come back as images. Other formats return metadata only unless include_base64 is set.
-        save_to_download_dir also writes the file into TRONCLASS_DOWNLOAD_DIR on the server machine.
+        Identify the file with exactly one of: reference_id or upload_id (from download_file_args in
+        list_activity_files / list_course_files / bulletins / forum posts), or url (a TronClass /api file
+        link or a signed storage link such as mediaelearn2.fju.edu.tw).
+
+        mode:
+          auto   - text files, PDF, DOCX, PPTX: extracted text; XLSX: rows per sheet; images: the image.
+          text   - extracted text only.
+          pages  - PDF: render pages as images (diagrams, scans, slides); PPTX: the pictures on the slides.
+                   Up to 8 per call; choose with pages, e.g. "1-4" or "2,5".
+          base64 - raw bytes as base64 in chunks: byte_offset/byte_length, follow next_offset.
+        pages also limits text extraction for PDF/PPTX. save_to_download_dir writes the file into
+        TRONCLASS_DOWNLOAD_DIR on the server machine.
         """
-        downloaded = tron.download_upload(upload_id=upload_id, reference_id=reference_id)
+        given = [value is not None for value in (upload_id, reference_id, url)]
+        if sum(given) != 1:
+            raise TronClassError("Pass exactly one of upload_id, reference_id or url.")
+        mode = mode.lower().strip()
+        if mode not in ("auto", "text", "pages", "base64"):
+            raise TronClassError("mode must be auto, text, pages or base64.")
+        if url is not None:
+            downloaded = tron.download_url(url)
+        else:
+            downloaded = tron.download_upload(upload_id=upload_id, reference_id=reference_id)
         if not downloaded.get("ok"):
             return _json(downloaded)
         content: bytes = downloaded["content"]
-        name = downloaded.get("name") or f"upload-{upload_id or reference_id}"
+        name = downloaded.get("name") or f"upload-{upload_id or reference_id or 'file'}"
         content_type = downloaded["content_type"].split(";")[0].strip()
+        suffix = Path(name).suffix.lower()
         info: dict[str, Any] = {
             "ok": True,
             "name": name,
@@ -1087,16 +2236,66 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
             target.write_bytes(content)
             info["saved_to"] = str(target)
 
-        suffix = Path(name).suffix.lower()
+        if mode == "base64":
+            start = max(0, byte_offset)
+            length = max(1, min(byte_length, _DEFAULT_BASE64_CHUNK))
+            chunk = content[start : start + length]
+            end = start + len(chunk)
+            info.update(
+                {
+                    "byte_offset": start,
+                    "byte_length": len(chunk),
+                    "next_offset": end if end < len(content) else None,
+                    "complete": start == 0 and end >= len(content),
+                    "content_base64": base64.b64encode(chunk).decode("ascii"),
+                }
+            )
+            return _json(info)
+
+        is_pdf = suffix == ".pdf" or content_type == "application/pdf"
+        if mode == "pages":
+            if is_pdf:
+                total = _pdf_page_count(content)
+                selected = _parse_page_spec(pages, total)
+                chosen = selected[:_MAX_PAGE_IMAGES]
+                rendered = _render_pdf_pages(content, chosen)
+                info.update({"page_count": total, "rendered_pages": chosen})
+                if len(selected) > len(chosen):
+                    info["note"] = f"Rendered the first {len(chosen)} requested pages; ask for the next range with pages."
+                blocks: list[Any] = [TextContent(type="text", text=_json(info))]
+                for number, data in rendered:
+                    blocks.append(TextContent(type="text", text=f"page {number}"))
+                    blocks.append(ImageContent(type="image", data=base64.b64encode(data).decode(), mimeType="image/jpeg"))
+                return blocks
+            if suffix == ".pptx":
+                images, skipped = _pptx_slide_images(content, pages, _MAX_PAGE_IMAGES)
+                info.update({"image_count": len(images), "skipped": skipped or None})
+                info["text"] = (_extract_text(name, content_type, content, pages) or "")[:max_chars]
+                blocks = [TextContent(type="text", text=_json(info))]
+                for number, media, data, mime in images:
+                    blocks.append(TextContent(type="text", text=f"slide {number}: {media}"))
+                    blocks.append(ImageContent(type="image", data=base64.b64encode(data).decode(), mimeType=mime))
+                return blocks
+            raise TronClassError("mode='pages' supports PDF and PPTX files. Use mode='base64' for other binaries.")
+
         image_type = _IMAGE_TYPES.get(suffix) or (content_type if content_type.startswith("image/") else None)
-        if image_type:
+        if image_type and mode == "auto":
             return [
                 TextContent(type="text", text=_json(info)),
                 ImageContent(type="image", data=base64.b64encode(content).decode(), mimeType=image_type),
             ]
 
+        if suffix in (".xlsx", ".xlsm") and mode == "auto":
+            try:
+                info.update(_extract_xlsx_rows(content, sheet=sheet, max_rows=max(1, max_rows)))
+                return _json(info)
+            except TronClassError:
+                raise
+            except Exception as exc:  # fall back to shared-strings text below
+                info["extract_error"] = f"{type(exc).__name__}: {exc}"
+
         try:
-            text = _extract_text(name, content_type, content)
+            text = _extract_text(name, content_type, content, pages)
         except Exception as exc:  # corrupt or unusual files should still return metadata
             info["extract_error"] = f"{type(exc).__name__}: {exc}"
             text = None
@@ -1104,13 +2303,13 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
             info["chars"] = len(text)
             info["truncated"] = len(text) > max_chars
             info["text"] = text[:max_chars]
+            if is_pdf:
+                info["hint"] = "Diagrams and images are not in the text; call again with mode='pages' to see pages."
         else:
-            info["note"] = "No text extraction for this format."
-            if include_base64:
-                info["content_base64"] = base64.b64encode(content).decode()
+            info["note"] = "No text extraction for this format. Use mode='base64' to get the bytes."
         return _json(info)
 
-    @mcp.tool()
+    @tool("student")
     def submit_homework_uploads(
         activity_id: int,
         upload_ids: list[int],
@@ -1118,7 +2317,7 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
         draft: bool = False,
         user_id: Optional[int] = None,
     ) -> str:
-        """Submit uploaded file IDs to a homework activity for the authenticated student."""
+        """Submit uploaded file IDs (upload.id from upload_file*) to a homework activity (its activity ID)."""
         return _json(
             tron.submit_homework_uploads(
                 activity_id,
@@ -1129,28 +2328,30 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
             )
         )
 
-    @mcp.tool()
+    # ----- notes, grades, org bulletins, resources --------------------------------
+
+    @tool()
     def list_notes(course_id: Optional[int] = None) -> str:
         """Return notes, optionally filtered by course ID."""
         params = {"course_id": course_id} if course_id is not None else None
         return _tool_call(tron, "GET", "/api/notes", params=params, compact_key="notes")
 
-    @mcp.tool()
+    @tool("student")
     def create_note(body: dict[str, Any]) -> str:
         """Create a note."""
         return _tool_call(tron, "POST", "/api/notes", body=body)
 
-    @mcp.tool()
+    @tool("student")
     def update_note(note_id: int, body: dict[str, Any]) -> str:
         """Update a note by ID."""
         return _tool_call(tron, "PUT", _item_path("/api/notes", note_id), body=body)
 
-    @mcp.tool()
+    @tool("student")
     def delete_note(note_id: int) -> str:
         """Delete a note by ID."""
         return _tool_call(tron, "DELETE", _item_path("/api/notes", note_id))
 
-    @mcp.tool()
+    @tool()
     def list_grades(course_id: Optional[int] = None, org_id: Optional[int] = None) -> str:
         """Return grades, optionally filtered by course_id or org_id."""
         params: dict[str, Any] = {}
@@ -1160,32 +2361,32 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
             params["org_id"] = org_id
         return _tool_call(tron, "GET", "/api/grades", params=params or None)
 
-    @mcp.tool()
+    @tool()
     def list_org_bulletins(params: Optional[dict[str, Any]] = None) -> str:
-        """List organization bulletins."""
+        """List organization-wide bulletins. For course announcements use list_course_bulletins."""
         return _tool_call(tron, "GET", "/api/org-bulletin/bulletins", params=params)
 
-    @mcp.tool()
+    @tool("all")
     def create_org_bulletin(body: dict[str, Any]) -> str:
-        """Create an organization bulletin."""
+        """Create an organization bulletin (admin)."""
         return _tool_call(tron, "POST", "/api/org-bulletin/bulletins", body=body)
 
-    @mcp.tool()
+    @tool("all")
     def update_org_bulletin(bulletin_id: int, body: dict[str, Any]) -> str:
-        """Update an organization bulletin by ID."""
+        """Update an organization bulletin by ID (admin)."""
         return _tool_call(tron, "PUT", _item_path("/api/org-bulletin/bulletins", bulletin_id), body=body)
 
-    @mcp.tool()
+    @tool("all")
     def delete_org_bulletin(bulletin_id: int) -> str:
-        """Delete an organization bulletin by ID."""
+        """Delete an organization bulletin by ID (admin)."""
         return _tool_call(tron, "DELETE", _item_path("/api/org-bulletin/bulletins", bulletin_id))
 
-    @mcp.tool()
+    @tool()
     def list_org_bulletin_classifications() -> str:
         """List organization bulletin classifications."""
         return _tool_call(tron, "GET", "/api/org-bulletin/classifications")
 
-    @mcp.tool()
+    @tool()
     def list_resource_groups(course_id: Optional[int] = None, params: Optional[dict[str, Any]] = None) -> str:
         """List resource groups, optionally filtered by course ID."""
         merged = dict(params or {})
@@ -1193,27 +2394,27 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
             merged["course_id"] = course_id
         return _tool_call(tron, "GET", "/api/resource-groups", params=merged or None)
 
-    @mcp.tool()
+    @tool()
     def get_resource_group(group_id: int) -> str:
         """Fetch a resource group by ID."""
         return _tool_call(tron, "GET", _item_path("/api/resource-groups", group_id))
 
-    @mcp.tool()
+    @tool("all")
     def create_resource_group(body: dict[str, Any]) -> str:
-        """Create a resource group."""
+        """Create a resource group (instructor)."""
         return _tool_call(tron, "POST", "/api/resource-groups/", body=body)
 
-    @mcp.tool()
+    @tool("all")
     def update_resource_group(group_id: int, body: dict[str, Any]) -> str:
-        """Update a resource group by ID."""
+        """Update a resource group by ID (instructor)."""
         return _tool_call(tron, "PUT", _item_path("/api/resource-groups", group_id), body=body)
 
-    @mcp.tool()
+    @tool("all")
     def delete_resource_group(group_id: int) -> str:
-        """Delete a resource group by ID."""
+        """Delete a resource group by ID (instructor)."""
         return _tool_call(tron, "DELETE", _item_path("/api/resource-groups", group_id))
 
-    @mcp.tool()
+    @tool()
     def list_resource_group_folders(group_id: Optional[int] = None, params: Optional[dict[str, Any]] = None) -> str:
         """List resource group folders, optionally scoped by group ID."""
         merged = dict(params or {})
@@ -1221,7 +2422,7 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
             merged["group_id"] = group_id
         return _tool_call(tron, "GET", "/api/resource-groups/folders", params=merged or None)
 
-    @mcp.tool()
+    @tool()
     def list_resource_group_resources(group_id: Optional[int] = None, params: Optional[dict[str, Any]] = None) -> str:
         """List resources inside resource groups, optionally scoped by group ID."""
         merged = dict(params or {})
@@ -1229,7 +2430,7 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
             merged["group_id"] = group_id
         return _tool_call(tron, "GET", "/api/resource-groups/resources", params=merged or None)
 
-    @mcp.tool()
+    @tool()
     def list_entries(params: Optional[dict[str, Any]] = None) -> str:
         """List entry records."""
         return _tool_call(tron, "GET", "/api/entries", params=params)
@@ -1247,7 +2448,7 @@ def run_mcp_server(
     if not _MCP_SERVER_AVAILABLE:
         print(
             "Error: MCP server requires the 'mcp' package.\n"
-            "Install with: pip install -e .",
+            "Install dependencies with: uv sync",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -1281,13 +2482,14 @@ def run_mcp_server(
         # the secret path is what guards the endpoint.
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
-    print(f"TronClass MCP listening on http://{host}:{port}/<token>/mcp", file=sys.stderr)
+    print(f"TronClass MCP {__version__} listening on http://{host}:{port}/<token>/mcp", file=sys.stderr)
     server.run(transport="streamable-http")
 
 
 def main() -> None:
     load_dotenv(Path.cwd() / ".env", Path(__file__).resolve().parent / ".env")
     parser = argparse.ArgumentParser(description="Run the TronClass MCP server.")
+    parser.add_argument("--version", action="version", version=f"tronclass-mcp {__version__}")
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging to stderr.")
     parser.add_argument(
         "--transport",
@@ -1302,7 +2504,16 @@ def main() -> None:
         default=os.getenv("TRONCLASS_MCP_TOKEN"),
         help="Secret path segment for the HTTP endpoint (prefer the TRONCLASS_MCP_TOKEN env var).",
     )
+    parser.add_argument(
+        "--toolset",
+        choices=list(TOOLSETS),
+        default=None,
+        help="Which tools to expose: read, student (default) or all. Overrides TRONCLASS_TOOLSET.",
+    )
     args = parser.parse_args()
+    if args.toolset:
+        os.environ["TRONCLASS_TOOLSET"] = args.toolset
+    _resolve_toolset(None)  # fail fast on a bad TRONCLASS_TOOLSET
     run_mcp_server(
         verbose=args.verbose,
         transport=args.transport,

@@ -136,12 +136,6 @@ TRONCLASS_API_GROUPS = {
       "methods": []
     }
   ],
-  "angular.element": [
-    {
-      "url": "/api/angular.element",
-      "methods": []
-    }
-  ],
   "ask-questions": [
     {
       "url": "/api/ask-questions/",
@@ -988,18 +982,6 @@ TRONCLASS_API_GROUPS = {
       "methods": []
     }
   ],
-  "ng.": [
-    {
-      "url": "/api/ng.",
-      "methods": []
-    }
-  ],
-  "ngSanitize": [
-    {
-      "url": "/api/ngSanitize",
-      "methods": []
-    }
-  ],
   "notes": [
     {
       "url": "/api/notes",
@@ -1686,5 +1668,7 @@ TRONCLASS_API_GROUPS = {
   ]
 }
 
-TRONCLASS_API_COUNT = 251
-TRONCLASS_METHOD_COUNT = 204
+TRONCLASS_API_COUNT = sum(len(items) for items in TRONCLASS_API_GROUPS.values())
+TRONCLASS_METHOD_COUNT = sum(
+    1 for items in TRONCLASS_API_GROUPS.values() for item in items if item.get("methods")
+)

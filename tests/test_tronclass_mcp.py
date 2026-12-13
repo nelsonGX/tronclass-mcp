@@ -196,6 +196,10 @@ def _clear_env(monkeypatch):
     monkeypatch.delenv("TRONCLASS_PASSWORD", raising=False)
     monkeypatch.delenv("TRONCLASS_BASE_URL", raising=False)
     monkeypatch.delenv("TRONCLASS_VERIFY_TLS", raising=False)
+    monkeypatch.delenv("TRONCLASS_TOOLSET", raising=False)
+    monkeypatch.delenv("TRONCLASS_RAW_API_WRITE_ALLOW", raising=False)
+    monkeypatch.delenv("TRONCLASS_DOWNLOAD_HOSTS", raising=False)
+    monkeypatch.delenv("TRONCLASS_MAX_OUTPUT_CHARS", raising=False)
 
 
 class TestCatalogHelpers:
@@ -315,7 +319,7 @@ class TestFileHelpers:
 
 class TestMcpServer:
     def test_tools_registered(self):
-        server = tronclass_mcp.create_mcp_server(client=StubClient())
+        server = tronclass_mcp.create_mcp_server(client=StubClient(), toolset="all")
         tool_names = {tool.name for tool in server._tool_manager.list_tools()}
         assert {
             "server_info",
@@ -374,6 +378,13 @@ class TestMcpServer:
             "list_resource_group_folders",
             "list_resource_group_resources",
             "list_entries",
+            "list_due",
+            "list_activity_reads",
+            "list_course_bulletins",
+            "list_forum_categories",
+            "list_forum_topics",
+            "get_forum_topic",
+            "resolve_url",
         }.issubset(tool_names)
 
     def test_endpoint_catalog_tool(self):
@@ -406,9 +417,9 @@ class TestMcpServer:
         client = StubClient()
         server = tronclass_mcp.create_mcp_server(client=client)
         result = _run_tool(server, "list_course_activities", {"course_id": 101})
-        assert result["path"] == "/api/courses/101/activities"
-        assert not result["params"]
-        assert client.calls[-1]["method"] == "GET"
+        assert result["ok"] is True
+        assert [call["path"] for call in client.calls] == ["/api/courses/101/activities", "/api/courses/101/exams"]
+        assert all(call["method"] == "GET" for call in client.calls)
 
     def test_create_note_posts_body(self):
         client = StubClient()
@@ -420,7 +431,7 @@ class TestMcpServer:
 
     def test_update_resource_group_targets_item_endpoint(self):
         client = StubClient()
-        server = tronclass_mcp.create_mcp_server(client=client)
+        server = tronclass_mcp.create_mcp_server(client=client, toolset="all")
         result = _run_tool(server, "update_resource_group", {"group_id": 7, "body": {"name": "Docs"}})
         assert result["path"] == "/api/resource-groups/7"
         assert result["method"] == "PUT"
@@ -428,7 +439,7 @@ class TestMcpServer:
 
     def test_batch_delete_exams_sends_json_body(self):
         client = StubClient()
-        server = tronclass_mcp.create_mcp_server(client=client)
+        server = tronclass_mcp.create_mcp_server(client=client, toolset="all")
         result = _run_tool(server, "batch_delete_exams", {"exam_ids": [1, 2, 3]})
         assert result["path"] == "/api/exams/batch_delete"
         assert result["method"] == "DELETE"
@@ -615,3 +626,483 @@ class TestMain:
         assert os.environ["TRONCLASS_USERNAME"] == "student"
         assert os.environ["TRONCLASS_MCP_PORT"] == "9000"
         assert os.environ["TRONCLASS_PASSWORD"] == "from_shell"
+
+
+class RoutedClient(StubClient):
+    """Answers GETs from a path -> payload table; unknown paths get a 404 like TronClass does."""
+
+    def __init__(self, routes):
+        super().__init__()
+        self.routes = routes
+
+    def request(self, method, path, params=None, json_body=None, form_body=None):
+        self.calls.append({"method": method, "path": path, "params": params, "json_body": json_body})
+        if path in self.routes:
+            return {"ok": True, "status": 200, "data": self.routes[path]}
+        return {"ok": False, "status": 404, "data": {"message": "未找到資源"}}
+
+
+def _future(days):
+    from datetime import datetime, timedelta, timezone
+
+    return (datetime.now(timezone.utc) + timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class TestSecurity:
+    def test_normalize_response_drops_headers_and_session_token(self):
+        response = FakeResponse(
+            json_data={"todo_list": []},
+            headers={"Set-Cookie": "session=SECRET", "X-SESSION-ID": "SECRET", "Content-Type": "application/json"},
+        )
+        result = tronclass_mcp.TronClassClient._normalize_response(response)
+        assert "headers" not in result
+        assert "SECRET" not in json.dumps(result)
+        assert result["data"] == {"todo_list": []}
+
+    def test_normalize_response_does_not_decode_binary(self):
+        response = FakeResponse(status_code=200, content_type="application/octet-stream")
+        response.content = b"\x00\x01\x02"
+        result = tronclass_mcp.TronClassClient._normalize_response(response)
+        assert result["size"] == 3
+        assert "text" not in result
+
+    def test_normalize_response_trims_html_error_pages(self):
+        response = FakeResponse(status_code=500, text="<html><body><div>系統錯誤</div></body></html>", content_type="text/html")
+        result = tronclass_mcp.TronClassClient._normalize_response(response)
+        assert result["text"] == "系統錯誤"
+
+    def test_raw_api_refuses_writes_by_default(self):
+        client = StubClient()
+        server = tronclass_mcp.create_mcp_server(client=client)
+        with pytest.raises(Exception, match="read-only"):
+            _run_tool(server, "raw_api", {"path": "/api/notes", "method": "POST", "json_body": {"a": 1}})
+        assert client.calls == []
+
+    def test_raw_api_rejects_dot_dot(self):
+        server = tronclass_mcp.create_mcp_server(client=StubClient())
+        with pytest.raises(Exception, match=r"\.\."):
+            _run_tool(server, "raw_api", {"path": "/api/../cas/v1/tickets"})
+
+    def test_raw_api_write_allow_list(self, monkeypatch):
+        monkeypatch.setenv("TRONCLASS_RAW_API_WRITE_ALLOW", "POST /api/topics/*/replies")
+        client = StubClient()
+        server = tronclass_mcp.create_mcp_server(client=client)
+        result = _run_tool(server, "raw_api", {"path": "/api/topics/5/replies", "method": "post", "json_body": {"content": "hi"}})
+        assert result["method"] == "POST"
+        with pytest.raises(Exception, match="read-only"):
+            _run_tool(server, "raw_api", {"path": "/api/topics/5", "method": "DELETE"})
+
+    def test_raw_api_writes_allowed_in_all_toolset(self):
+        client = StubClient()
+        server = tronclass_mcp.create_mcp_server(client=client, toolset="all")
+        result = _run_tool(server, "raw_api", {"path": "/api/notes", "method": "POST", "json_body": {"a": 1}})
+        assert result["method"] == "POST"
+
+    def test_toolsets_control_registered_tools(self):
+        names = {
+            toolset: {tool.name for tool in tronclass_mcp.create_mcp_server(client=StubClient(), toolset=toolset)._tool_manager.list_tools()}
+            for toolset in ("read", "student", "all")
+        }
+        assert names["read"] < names["student"] < names["all"]
+        assert "submit_homework_uploads" not in names["read"]
+        assert "submit_homework_uploads" in names["student"]
+        for instructor_tool in ("create_exam", "batch_delete_exams", "delete_activity", "create_org_bulletin"):
+            assert instructor_tool not in names["student"]
+            assert instructor_tool in names["all"]
+
+    def test_toolset_env_and_validation(self, monkeypatch):
+        monkeypatch.setenv("TRONCLASS_TOOLSET", "read")
+        server = tronclass_mcp.create_mcp_server(client=StubClient())
+        assert "create_note" not in {tool.name for tool in server._tool_manager.list_tools()}
+        with pytest.raises(tronclass_mcp.TronClassError):
+            tronclass_mcp.create_mcp_server(client=StubClient(), toolset="admin")
+
+    def test_peer_review_todos_do_not_include_raw_payload(self):
+        client = tronclass_mcp.TronClassClient(tronclass_mcp.TronClassConfig(username="u", password="p"), session=FakeSession())
+        with patch.object(client, "request", return_value={"ok": True, "status": 200, "data": {"todo_list": [{"id": 1, "not_scored_num": 2}]}}):
+            result = client.list_peer_review_todos()
+        assert "raw" not in result
+        assert result["count"] == 1
+
+    def test_download_host_allow_list(self, monkeypatch):
+        base = "https://elearn2.fju.edu.tw"
+        assert tronclass_mcp._download_host_allowed("https://mediaelearn2.fju.edu.tw/a/b.pdf?sig=1", base)
+        assert tronclass_mcp._download_host_allowed("https://elearn2.fju.edu.tw/api/uploads/1/blob", base)
+        assert not tronclass_mcp._download_host_allowed("https://evil.example/fju.edu.tw", base)
+        assert not tronclass_mcp._download_host_allowed("http://mediaelearn2.fju.edu.tw/x", base)
+        assert not tronclass_mcp._download_host_allowed("https://x.edu.tw/x", base)
+        monkeypatch.setenv("TRONCLASS_DOWNLOAD_HOSTS", "files.example.com")
+        assert tronclass_mcp._download_host_allowed("https://files.example.com/x", base)
+        assert not tronclass_mcp._download_host_allowed("https://mediaelearn2.fju.edu.tw/x", base)
+
+    def test_download_url_rejects_other_hosts(self):
+        client = tronclass_mcp.TronClassClient(tronclass_mcp.TronClassConfig(username="u", password="p"), session=FakeSession())
+        with pytest.raises(tronclass_mcp.TronClassError):
+            client.download_url("https://169.254.169.254/latest/meta-data")
+
+
+class TestOutputSize:
+    def test_oversized_output_is_flagged_not_silently_cut(self, monkeypatch):
+        monkeypatch.setenv("TRONCLASS_MAX_OUTPUT_CHARS", "5000")
+        text = tronclass_mcp._json({"ok": True, "items": ["x" * 100] * 200})
+        payload = json.loads(text)
+        assert payload["output_truncated"] is True
+        assert payload["total_chars"] > 5000
+        assert len(text) < 5000
+
+    def test_page_helper(self):
+        page = tronclass_mcp._page(list(range(10)), 4, 3)
+        assert page["items"] == [4, 5, 6]
+        assert page["next_offset"] == 7
+        assert tronclass_mcp._page(list(range(10)), 8, 5)["has_more"] is False
+
+    def test_html_to_text(self):
+        assert tronclass_mcp._html_to_text("<p>A&amp;B</p><ol><li>one</li><li>two</li></ol>") == "A&B\n\n- one\n- two"
+
+
+class TestCoursesAndActivities:
+    COURSES = {
+        "courses": [
+            {"id": 1, "name": "Now", "start_date": "2026-08-01", "end_date": "2027-02-01", "semester": {"id": 393}, "academic_year": {"name": "115"}, "instructors": [{"id": 9, "name": "T"}]},
+            {"id": 2, "name": "Old", "start_date": "2026-02-01", "end_date": "2026-07-31", "semester": None, "academic_year": None},
+        ]
+    }
+
+    def test_select_current_courses_by_dates(self):
+        from datetime import date
+
+        courses = self.COURSES["courses"]
+        assert [c["id"] for c in tronclass_mcp._select_current_courses(courses, date(2026, 12, 13))] == [1]
+        # Between terms: fall back to the most recently started term.
+        assert [c["id"] for c in tronclass_mcp._select_current_courses(courses, date(2027, 3, 1))] == [1]
+
+    def test_list_my_courses_defaults_to_current(self):
+        client = RoutedClient({"/api/my-courses": self.COURSES})
+        server = tronclass_mcp.create_mcp_server(client=client)
+        with patch.object(tronclass_mcp, "_select_current_courses", side_effect=lambda courses: courses[:1]):
+            result = _run_tool(server, "list_my_courses")
+        assert result["count"] == 1 and result["total_enrolled"] == 2
+        assert result["courses"][0] == {
+            "id": 1, "name": "Now", "course_code": None, "semester_id": 393, "academic_year": "115",
+            "instructors": ["T"], "department": None, "start_date": "2026-08-01", "end_date": "2027-02-01",
+        }
+        everything = _run_tool(server, "list_my_courses", {"all_semesters": True})
+        assert everything["count"] == 2
+
+    def test_list_course_activities_is_slim_and_merges_exams(self):
+        activities = [
+            {"id": 10, "type": "material", "title": "Slides", "data": {"description": "<p>long</p>"}, "uploads": [{"id": 1, "reference_id": 2, "name": "a.pdf"}], "rubric_instance": {"x": 1}},
+            {"id": 11, "type": "homework", "title": "HW", "end_time": "2026-12-13T15:59:00Z"},
+            {"id": 12, "type": "forum", "title": "Board", "topic_category_id": 99},
+        ]
+        client = RoutedClient(
+            {
+                "/api/courses/5/activities": {"activities": activities},
+                "/api/courses/5/exams": {"exams": [{"id": 77, "type": "exam", "title": "Quiz", "exam_submissions": [77]}]},
+                "/api/course/5/activity-reads-for-user": {"activity_reads": [
+                    {"activity_id": 10, "activity_type": "learning_activity", "completeness": "full"},
+                    {"activity_id": 77, "activity_type": "exam_activity", "completeness": "full"},
+                ]},
+            }
+        )
+        server = tronclass_mcp.create_mcp_server(client=client)
+        result = _run_tool(server, "list_course_activities", {"course_id": 5, "include_read_status": True, "limit": 10})
+        by_id = {item["id"]: item for item in result["items"]}
+        assert result["total"] == 4
+        assert "rubric_instance" not in by_id[10] and "description" not in by_id[10]
+        assert by_id[10]["file_count"] == 1 and by_id[10]["completeness"] == "full"
+        assert by_id[11]["end_time_local"] == "2026-12-13 23:59"
+        assert by_id[11]["completeness"] == "none"
+        assert by_id[12]["forum_category_id"] == 99
+        assert by_id[77]["type"] == "exam" and by_id[77]["submitted"] is True and by_id[77]["completeness"] == "full"
+
+        detailed = _run_tool(server, "list_course_activities", {"course_id": 5, "types": ["material"], "include_details": True})
+        assert detailed["total"] == 1
+        assert detailed["items"][0]["description"] == "long"
+        assert detailed["items"][0]["files"][0]["download_file_args"] == {"reference_id": 2}
+
+    def test_list_course_activities_reports_errors_after_retry(self):
+        client = RoutedClient({})
+        server = tronclass_mcp.create_mcp_server(client=client)
+        with patch.object(tronclass_mcp.time, "sleep"):
+            result = _run_tool(server, "list_course_activities", {"course_id": 8})
+        assert result["ok"] is False and result["status"] == 404 and result["retried"] is True
+        assert "hint" in result
+        assert [call["path"] for call in client.calls] == ["/api/courses/8/activities"] * 2
+
+    def test_list_due_merges_todos_forums_questionnaires_and_exams(self):
+        soon, later, far = _future(2), _future(5), _future(60)
+        client = RoutedClient(
+            {
+                "/api/my-courses": {"courses": [{"id": 1, "name": "AI", "start_date": "2000-01-01", "end_date": "2999-01-01"}]},
+                "/api/todos": {"todo_list": [{"id": 11, "type": "homework", "title": "HW", "course_id": 1, "course_name": "AI", "end_time": soon, "not_scored_num": 3}]},
+                "/api/courses/1/activities": {"activities": [
+                    {"id": 11, "type": "homework", "title": "HW", "end_time": soon},
+                    {"id": 12, "type": "forum", "title": "Discuss", "end_time": later},
+                    {"id": 13, "type": "questionnaire", "title": "Survey", "end_time": later},
+                    {"id": 14, "type": "forum", "title": "Feedback board", "end_time": None},
+                    {"id": 15, "type": "homework", "title": "Far", "end_time": far},
+                    {"id": 16, "type": "material", "title": "Slides", "end_time": soon},
+                ]},
+                "/api/courses/1/exams": {"exams": [{"id": 12, "title": "Quiz", "end_time": later, "exam_submissions": []}]},
+                "/api/course/1/activity-reads-for-user": {"activity_reads": [{"activity_id": 13, "activity_type": "learning_activity", "completeness": "full"}]},
+            }
+        )
+        server = tronclass_mcp.create_mcp_server(client=client)
+        result = _run_tool(server, "list_due", {"days": 14})
+        got = {(item["type"], item["id"]): item["status"] for item in result["items"]}
+        # Exam 12 and forum 12 share a number but are different records.
+        assert got == {("homework", 11): "todo", ("forum", 12): "open", ("exam", 12): "open"}
+        assert result["items"][0]["peer_reviews_pending"] == 3
+        with_done = _run_tool(server, "list_due", {"days": 14, "include_done": True, "include_undated": True})
+        got = {(item["type"], item["id"]): item["status"] for item in with_done["items"]}
+        assert got[("questionnaire", 13)] == "done" and ("forum", 14) in got
+        excluded = _run_tool(server, "list_due", {"exclude_course_ids": [1]})
+        assert excluded["count"] == 0
+
+
+class TestForumsBulletinsUrls:
+    def test_forum_categories_and_topics(self):
+        client = RoutedClient(
+            {
+                "/api/courses/3/topic-categories": {"topic_categories": [
+                    {"id": 1, "activity_id": 0, "title": "", "topics": []},
+                    {"id": 2, "activity_id": 20, "title": "Week1", "activity": {"is_closed": False}, "topics": [{"id": 7, "reply_count": 4}, {"id": 8, "reply_count": 1}]},
+                ]},
+                "/api/forum/categories/2": {"activity_id": 20, "id": 2, "result": {"page": 1, "pages": 1, "total": 1, "topics": [
+                    {"id": 7, "title": "Q1", "content": "<p>Answer&nbsp;this</p>", "created_by": {"id": 5, "name": "Prof"}, "enrollments": [{"roles": ["instructor"]}], "reply_count": 4, "unread_reply_count": 2}
+                ]}},
+            }
+        )
+        server = tronclass_mcp.create_mcp_server(client=client)
+        categories = _run_tool(server, "list_forum_categories", {"course_id": 3})
+        assert categories["items"][0]["title"] == "(course discussion board)"
+        assert categories["items"][1] == {"category_id": 2, "activity_id": 20, "title": "Week1", "topic_count": 2, "reply_count": 5, "topic_ids": [7, 8], "is_closed": False, "end_time": None}
+        topics = _run_tool(server, "list_forum_topics", {"category_id": 2})
+        assert topics["items"][0]["content"] == "Answer this"
+        assert topics["items"][0]["author_role"] == "instructor"
+        assert client.calls[-1]["params"] == {"page": 1, "page_size": 20}
+
+    def test_get_forum_topic_drops_roster_and_student_numbers(self):
+        replies = [
+            {"id": 100 + i, "content": f"<div>reply {i}</div>", "created_at": f"2026-12-11T0{i}:00:00Z", "created_by": {"id": 40 + i, "name": f"S{i}", "user_no": "412401135"}, "comments": [], "uploads": []}
+            for i in range(5)
+        ]
+        topic = {
+            "id": 9, "title": "T", "category_id": 2, "activity_id": 20, "content": "<p>Q</p>", "created_by": {"id": 5, "name": "Prof"},
+            "enrollments": [{"roles": ["instructor"], "user_id": 5}] + [{"roles": ["student"], "user_id": 40 + i} for i in range(5)],
+            "replies": replies,
+        }
+        server = tronclass_mcp.create_mcp_server(client=RoutedClient({"/api/topics/9": topic}))
+        result = _run_tool(server, "get_forum_topic", {"topic_id": 9, "reply_limit": 2, "newest_first": True})
+        text = json.dumps(result, ensure_ascii=False)
+        assert "412401135" not in text and "enrollments" not in text
+        assert result["topic"]["author_role"] == "instructor" and result["topic"]["forum_category_id"] == 2
+        assert [reply["content"] for reply in result["replies"]["items"]] == ["reply 4", "reply 3"]
+        assert result["replies"]["total"] == 5 and result["replies"]["next_offset"] == 2
+        assert result["replies"]["items"][0]["author_role"] == "student"
+
+    def test_course_bulletins_single_course(self):
+        bulletins = {"bulletins": [
+            {"id": 1, "title": "Old", "created_at": "2026-09-30T02:42:28Z", "content": "<p>Room change</p>", "created_by": {"name": "T"}, "uploads": []},
+            {"id": 2, "title": "New", "created_at": "2026-12-05T04:06:17Z", "content": "<p>Quiz</p>", "created_by": {"name": "T"}, "uploads": [{"id": 37722298, "reference_id": 32759416, "name": "Sample.pdf"}]},
+        ]}
+        server = tronclass_mcp.create_mcp_server(client=RoutedClient({"/api/courses/4/bulletins": bulletins}))
+        result = _run_tool(server, "list_course_bulletins", {"course_id": 4})
+        assert [item["title"] for item in result["items"]] == ["New", "Old"]
+        assert result["items"][0]["content"] == "Quiz"
+        assert result["items"][0]["files"][0]["download_file_args"] == {"reference_id": 32759416}
+        assert result["items"][0]["created_at_local"] == "2026-12-05 12:06"
+
+    def test_parse_tronclass_url_variants(self):
+        parse = tronclass_mcp._parse_tronclass_url
+        assert parse("https://elearn2.fju.edu.tw/course/401373/learning-activity#/3240070")["activity_id"] == 3240070
+        parsed = parse("https://elearn2.fju.edu.tw/course/401373/learning-activity/full-screen#/3225274")
+        assert parsed["course_id"] == 401373 and parsed["activity_id"] == 3225274
+        assert parse("https://elearn2.fju.edu.tw/course/401373/forum#/topics/2217628")["topic_id"] == 2217628
+        assert parse("https://elearn2.fju.edu.tw/course/390480/content#/")["course_id"] == 390480
+        assert "activity_id" not in parse("https://elearn2.fju.edu.tw/course/390480/content#/")
+        assert parse("https://elearn2.fju.edu.tw/course/1/learning-activity?activity_id=55")["activity_id"] == 55
+        assert parse("https://elearn2.fju.edu.tw/course/1/exam/176746")["exam_id"] == 176746
+
+    def test_resolve_url_looks_up_ids(self):
+        client = RoutedClient(
+            {
+                "/api/activities/3240070": {"id": 3240070, "type": "forum", "title": "Week13", "course_id": 401373, "topic_category_id": 989413},
+                "/api/courses/401373": {"id": 401373, "name": "AI", "semester": {"id": 393}},
+            }
+        )
+        server = tronclass_mcp.create_mcp_server(client=client)
+        result = _run_tool(server, "resolve_url", {"url": "https://elearn2.fju.edu.tw/course/401373/learning-activity#/3240070"})
+        assert result["resolved"]["activity"]["forum_category_id"] == 989413
+        assert result["resolved"]["course"]["name"] == "AI"
+        assert "list_course_activities" in result["next_tools"]
+
+
+class TestDownloadModes:
+    def test_base64_mode_returns_real_chunks(self):
+        payload = bytes(range(256)) * 3
+        client = FileStubClient(download={"ok": True, "name": "blob.bin", "content_type": "application/octet-stream", "content": payload})
+        server = tronclass_mcp.create_mcp_server(client=client)
+        first = _run_tool(server, "download_file", {"upload_id": 1, "mode": "base64", "byte_length": 500})
+        second = _run_tool(server, "download_file", {"upload_id": 1, "mode": "base64", "byte_offset": first["next_offset"], "byte_length": 500})
+        assert first["byte_length"] == 500 and second["next_offset"] is None
+        import base64 as b64
+
+        assert b64.b64decode(first["content_base64"]) + b64.b64decode(second["content_base64"]) == payload
+
+    def test_xlsx_returns_rows_per_sheet(self):
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Scores"
+        sheet.append(["name", "score"])
+        sheet.append(["amy", 90])
+        sheet.append(["bob", 85.5])
+        other = workbook.create_sheet("Notes")
+        other.append(["hello"])
+        buffer = io.BytesIO()
+        workbook.save(buffer)
+        client = FileStubClient(download={"ok": True, "name": "作業二.xlsx", "content_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "content": buffer.getvalue()})
+        server = tronclass_mcp.create_mcp_server(client=client)
+        result = _run_tool(server, "download_file", {"reference_id": 3, "max_rows": 2})
+        assert result["sheet_names"] == ["Scores", "Notes"]
+        scores = result["sheets"][0]
+        assert scores["rows"] == [["name", "score"], ["amy", 90]]
+        assert scores["total_rows"] == 3 and scores["truncated"] is True
+        only = _run_tool(server, "download_file", {"reference_id": 3, "sheet": "Notes"})
+        assert only["sheets"] == [{"name": "Notes", "total_rows": 1, "returned_rows": 1, "truncated": False, "rows": [["hello"]]}]
+
+    def test_pdf_pages_mode_renders_images(self):
+        from pypdf import PdfWriter
+
+        writer = PdfWriter()
+        for _ in range(3):
+            writer.add_blank_page(width=200, height=100)
+        buffer = io.BytesIO()
+        writer.write(buffer)
+        client = FileStubClient(download={"ok": True, "name": "slides.pdf", "content_type": "application/pdf", "content": buffer.getvalue()})
+        server = tronclass_mcp.create_mcp_server(client=client)
+        blocks = _run_tool(server, "download_file", {"upload_id": 1, "mode": "pages", "pages": "2-3"})
+        info = json.loads(blocks[0].text)
+        assert info["page_count"] == 3 and info["rendered_pages"] == [2, 3]
+        images = [block for block in blocks if block.type == "image"]
+        assert len(images) == 2 and images[0].mimeType == "image/jpeg"
+        text = _run_tool(server, "download_file", {"upload_id": 1})
+        assert "mode='pages'" in text["hint"]
+
+    def test_pptx_pages_mode_returns_slide_pictures(self):
+        pptx = _office_zip(
+            {
+                "ppt/slides/slide1.xml": "<p:sld><a:p><a:t>Diagram</a:t></a:p></p:sld>",
+                "ppt/slides/_rels/slide1.xml.rels": '<Relationships><Relationship Target="../media/image1.png"/><Relationship Target="../media/image2.emf"/></Relationships>',
+                "ppt/media/image1.png": "\x89PNG",
+                "ppt/media/image2.emf": "emf",
+            }
+        )
+        client = FileStubClient(download={"ok": True, "name": "deck.pptx", "content_type": "application/octet-stream", "content": pptx})
+        server = tronclass_mcp.create_mcp_server(client=client)
+        blocks = _run_tool(server, "download_file", {"upload_id": 1, "mode": "pages"})
+        info = json.loads(blocks[0].text)
+        assert info["image_count"] == 1 and "Diagram" in info["text"]
+        assert any("image2.emf" in item for item in info["skipped"])
+        assert blocks[-1].type == "image" and blocks[-1].mimeType == "image/png"
+
+    def test_download_file_requires_exactly_one_source(self):
+        server = tronclass_mcp.create_mcp_server(client=FileStubClient())
+        with pytest.raises(Exception, match="exactly one"):
+            _run_tool(server, "download_file", {"upload_id": 1, "url": "https://mediaelearn2.fju.edu.tw/x"})
+
+    def test_client_download_url_fetches_signed_link_without_session(self):
+        session = FakeSession()
+        client = tronclass_mcp.TronClassClient(tronclass_mcp.TronClassConfig(username="u", password="p"), session=session)
+        client._session_id = "SID"
+        storage = FakeResponse(status_code=200, content_type="application/pdf")
+        storage.content = b"%PDF"
+        with patch.object(tronclass_mcp.requests, "get", return_value=storage) as get:
+            result = client.download_url("https://mediaelearn2.fju.edu.tw/files/%E8%AC%9B%E7%BE%A9.pdf?sig=abc")
+        assert session.calls == []
+        assert "headers" not in get.call_args[1]
+        assert result["name"] == "講義.pdf" and result["content"] == b"%PDF"
+
+
+class TestServerInfo:
+    def test_server_info_reports_version_and_toolset(self):
+        server = tronclass_mcp.create_mcp_server(client=StubClient(), toolset="read")
+        info = _run_tool(server, "server_info")
+        assert info["version"] == tronclass_mcp.__version__
+        assert info["toolset"] == "read"
+        assert info["raw_api_writes"] == "blocked (GET only)"
+        assert "endpoint_groups" not in info
+
+    def test_catalog_has_no_scraper_artifacts(self):
+        groups = set(tronclass_mcp.TRONCLASS_API_GROUPS)
+        assert not groups & {"angular.element", "ng.", "ngSanitize"}
+        assert tronclass_mcp.TRONCLASS_API_COUNT == sum(len(v) for v in tronclass_mcp.TRONCLASS_API_GROUPS.values())
+
+
+class TestReviewFixes:
+    def _client(self):
+        return tronclass_mcp.TronClassClient(tronclass_mcp.TronClassConfig(username="u", password="p"), session=FakeSession())
+
+    def test_download_url_revalidates_each_redirect_hop(self):
+        hop = FakeResponse(status_code=302, headers={"Location": "http://169.254.169.254/latest"}, content_type="text/html")
+        with patch.object(tronclass_mcp.requests, "get", return_value=hop) as get:
+            with pytest.raises(tronclass_mcp.TronClassError, match="redirect"):
+                self._client().download_url("https://mediaelearn2.fju.edu.tw/open?next=x")
+        assert get.call_args[1]["allow_redirects"] is False
+
+    def test_download_url_follows_allowed_redirects(self):
+        hop = FakeResponse(status_code=302, headers={"Location": "https://files.fju.edu.tw/b.pdf"}, content_type="text/html")
+        final = FakeResponse(status_code=200, content_type="application/pdf")
+        final.content = b"%PDF"
+        with patch.object(tronclass_mcp.requests, "get", side_effect=[hop, final]) as get:
+            result = self._client().download_url("https://mediaelearn2.fju.edu.tw/a")
+        assert result["content"] == b"%PDF" and result["name"] == "b.pdf"
+        assert get.call_args_list[1][0][0] == "https://files.fju.edu.tw/b.pdf"
+
+    def test_download_url_rejects_dot_dot_on_tronclass_host(self):
+        with pytest.raises(tronclass_mcp.TronClassError):
+            self._client().download_url("https://elearn2.fju.edu.tw/api/../cas/v1/tickets")
+
+    def test_list_due_lists_recent_undated_forums_and_overdue_todos(self):
+        from datetime import datetime, timedelta, timezone
+
+        recent = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old = (datetime.now(timezone.utc) - timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        past = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        client = RoutedClient(
+            {
+                "/api/my-courses": {"courses": [{"id": 1, "name": "AI", "start_date": "2000-01-01", "end_date": "2999-01-01"}]},
+                "/api/todos": {"todo_list": [{"id": 20, "type": "homework", "title": "Late HW", "course_id": 1, "end_time": past}]},
+                "/api/courses/1/activities": {"activities": [
+                    {"id": 20, "type": "homework", "title": "Late HW", "end_time": past},
+                    {"id": 21, "type": "forum", "title": "Week13", "end_time": None, "is_started": True, "data": {"publish_time": recent}},
+                    {"id": 22, "type": "forum", "title": "Week12", "end_time": None, "is_started": True, "data": {"publish_time": recent}},
+                    {"id": 23, "type": "forum", "title": "Feedback board", "end_time": None, "is_started": True, "data": {"publish_time": old}},
+                    {"id": 24, "type": "homework", "title": "Missed, not on todo", "end_time": past},
+                ]},
+                "/api/courses/1/exams": {"exams": []},
+                "/api/course/1/activity-reads-for-user": {"activity_reads": [
+                    {"activity_id": 21, "activity_type": "learning_activity", "completeness": "full"},
+                    {"activity_id": 22, "activity_type": "learning_activity", "completeness": "part"},
+                ]},
+            }
+        )
+        result = _run_tool(tronclass_mcp.create_mcp_server(client=client), "list_due")
+        assert [(item["id"], item["status"]) for item in result["items"]] == [(20, "overdue")]
+        assert [(item["id"], item["status"]) for item in result["undated_open"]] == [(22, "partial")]
+
+    def test_list_due_prefers_todo_deadline_for_peer_review(self):
+        client = RoutedClient(
+            {
+                "/api/my-courses": {"courses": [{"id": 1, "name": "AI", "start_date": "2000-01-01", "end_date": "2999-01-01"}]},
+                "/api/todos": {"todo_list": [{"id": 30, "type": "homework", "title": "Video", "course_id": 1, "end_time": _future(10), "not_scored_num": 18}]},
+                "/api/courses/1/activities": {"activities": [{"id": 30, "type": "homework", "title": "Video", "end_time": "2020-01-01T00:00:00Z"}]},
+                "/api/courses/1/exams": {"exams": []},
+                "/api/course/1/activity-reads-for-user": {"activity_reads": []},
+            }
+        )
+        result = _run_tool(tronclass_mcp.create_mcp_server(client=client), "list_due")
+        assert result["items"][0]["status"] == "todo" and result["items"][0]["peer_reviews_pending"] == 18

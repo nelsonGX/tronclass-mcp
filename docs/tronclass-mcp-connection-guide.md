@@ -4,20 +4,22 @@ This guide explains how to connect the TronClass MCP server to Codex, Claude Des
 
 ## 1. Server location
 
-Clone the repository and install dependencies:
+Clone the repository and install dependencies with [uv](https://docs.astral.sh/uv/):
 
 ```bash
 git clone git@github.com:JasonWu55/tronclass-mcp.git
 cd tronclass-mcp
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e .
+uv sync
 ```
 
-Use absolute paths in MCP client configuration:
+MCP clients start the server with:
 
-- Python runtime: `/absolute/path/to/tronclass-mcp/.venv/bin/python`
-- Server script: `/absolute/path/to/tronclass-mcp/tronclass_mcp.py`
+```bash
+uv run --directory /absolute/path/to/tronclass-mcp tronclass_mcp.py
+```
+
+If the client cannot find `uv` on its `PATH`, use the full path to the `uv` executable (`which uv`, or `where uv` on Windows). `--directory` also makes the server pick up the project's `.env` file.
+
 
 ## 2. Environment variables
 
@@ -37,10 +39,9 @@ Optional:
 ## 3. Start the server manually
 
 ```bash
-source /absolute/path/to/tronclass-mcp/.venv/bin/activate
 export TRONCLASS_USERNAME='YOUR_STUDENT_ID'
 export TRONCLASS_PASSWORD='YOUR_PASSWORD'
-python /absolute/path/to/tronclass-mcp/tronclass_mcp.py
+uv run --directory /absolute/path/to/tronclass-mcp tronclass_mcp.py
 ```
 
 The server uses stdio, so it waits for MCP JSON-RPC messages on stdin.
@@ -51,8 +52,7 @@ The server uses stdio, so it waits for MCP JSON-RPC messages on stdin.
 codex mcp add tronclass \
   --env TRONCLASS_USERNAME=YOUR_STUDENT_ID \
   --env TRONCLASS_PASSWORD=YOUR_PASSWORD \
-  -- /absolute/path/to/tronclass-mcp/.venv/bin/python \
-     /absolute/path/to/tronclass-mcp/tronclass_mcp.py
+  -- uv run --directory /absolute/path/to/tronclass-mcp tronclass_mcp.py
 ```
 
 Check it with:
@@ -76,8 +76,8 @@ Codex stores MCP server configuration in `~/.codex/config.toml`.
 {
   "mcpServers": {
     "tronclass": {
-      "command": "/absolute/path/to/tronclass-mcp/.venv/bin/python",
-      "args": ["/absolute/path/to/tronclass-mcp/tronclass_mcp.py"],
+      "command": "uv",
+      "args": ["run", "--directory", "/absolute/path/to/tronclass-mcp", "tronclass_mcp.py"],
       "env": {
         "TRONCLASS_USERNAME": "YOUR_STUDENT_ID",
         "TRONCLASS_PASSWORD": "YOUR_PASSWORD"
@@ -94,8 +94,8 @@ Add this to `~/.hermes/config.yaml` and restart Hermes:
 ```yaml
 mcp_servers:
   tronclass:
-    command: "/absolute/path/to/tronclass-mcp/.venv/bin/python"
-    args: ["/absolute/path/to/tronclass-mcp/tronclass_mcp.py"]
+    command: "uv"
+    args: ["run", "--directory", "/absolute/path/to/tronclass-mcp", "tronclass_mcp.py"]
     env:
       TRONCLASS_USERNAME: "YOUR_STUDENT_ID"
       TRONCLASS_PASSWORD: "YOUR_PASSWORD"
@@ -142,8 +142,8 @@ Check whether the session expired and retry. The client automatically refreshes 
 
 Verify:
 
-- Python path exists.
-- `mcp` and `requests` are installed in the venv.
+- The client can find `uv` (use its full path if not).
+- `uv sync` completed successfully in the project folder.
 - `tronclass_mcp.py` exists.
 - Credentials are present in environment or client config.
 

@@ -4,17 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tronclass-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "An MCP server (stdio or HTTP) for TronClass/CAS APIs."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
   "mcp>=1.0.0,<2.0.0",
+  "openpyxl>=3.1",
+  "Pillow>=10.0",
   "pypdf>=4.0.0",
+  "pypdfium2>=4.20",
   "requests>=2.31.0",
 ]
 
-[project.optional-dependencies]
+[dependency-groups]
 dev = [
   "pytest>=8.0.0",
 ]
