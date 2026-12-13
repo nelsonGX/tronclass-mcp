@@ -860,8 +860,7 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
     @mcp.tool()
     def list_course_activities(course_id: int, extra_params: Optional[dict[str, Any]] = None) -> str:
         """List activities for a course."""
-        params = {"course_id": course_id, **(extra_params or {})}
-        return _tool_call(tron, "GET", "/api/course/activities/", params=params)
+        return _tool_call(tron, "GET", f"/api/courses/{course_id}/activities", params=extra_params)
 
     @mcp.tool()
     def get_activity(activity_id: int) -> str:
@@ -1043,19 +1042,12 @@ def create_mcp_server(client: Optional[TronClassClient] = None, **settings: Any)
     @mcp.tool()
     def list_course_files(course_id: int) -> str:
         """List files attached to every activity in a course. Use download_file to fetch one."""
-        attempts = [
-            (f"/api/courses/{course_id}/activities", None),
-            ("/api/course/activities/", {"course_id": course_id}),
-        ]
-        result: dict[str, Any] = {}
-        for path, params in attempts:
-            result = tron.request("GET", path, params=params)
-            if result.get("ok"):
-                files = _collect_uploads(result.get("data"))
-                return _json(
-                    {"ok": True, "course_id": course_id, "source": path, "count": len(files), "files": files}
-                )
-        return _json(result)
+        path = f"/api/courses/{course_id}/activities"
+        result = tron.request("GET", path)
+        if not result.get("ok"):
+            return _json(result)
+        files = _collect_uploads(result.get("data"))
+        return _json({"ok": True, "course_id": course_id, "source": path, "count": len(files), "files": files})
 
     @mcp.tool()
     def download_file(

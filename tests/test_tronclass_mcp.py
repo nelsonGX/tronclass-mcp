@@ -406,8 +406,8 @@ class TestMcpServer:
         client = StubClient()
         server = tronclass_mcp.create_mcp_server(client=client)
         result = _run_tool(server, "list_course_activities", {"course_id": 101})
-        assert result["path"] == "/api/course/activities/"
-        assert result["params"] == {"course_id": 101}
+        assert result["path"] == "/api/courses/101/activities"
+        assert not result["params"]
         assert client.calls[-1]["method"] == "GET"
 
     def test_create_note_posts_body(self):
