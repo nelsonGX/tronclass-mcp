@@ -200,6 +200,9 @@ def _clear_env(monkeypatch):
     monkeypatch.delenv("TRONCLASS_RAW_API_WRITE_ALLOW", raising=False)
     monkeypatch.delenv("TRONCLASS_DOWNLOAD_HOSTS", raising=False)
     monkeypatch.delenv("TRONCLASS_MAX_OUTPUT_CHARS", raising=False)
+    monkeypatch.delenv("TRONCLASS_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("TRONCLASS_DOWNLOAD_CACHE_SECONDS", raising=False)
+    monkeypatch.delenv("TRONCLASS_DOWNLOAD_LINK_SECONDS", raising=False)
 
 
 class TestCatalogHelpers:
@@ -1025,6 +1028,164 @@ class TestDownloadModes:
         assert session.calls == []
         assert "headers" not in get.call_args[1]
         assert result["name"] == "講義.pdf" and result["content"] == b"%PDF"
+
+
+
+class _FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class _FakeRequestContext:
+    def __init__(self, headers, scheme="http"):
+        from types import SimpleNamespace
+
+        self.request = SimpleNamespace(headers=headers, url=SimpleNamespace(scheme=scheme))
+
+
+class _FakeCtx:
+    def __init__(self, headers):
+        self.request_context = _FakeRequestContext(headers)
+
+
+class TestDownloadCacheAndLinks:
+    TOKEN = "mcp-secret-token"
+
+    def _blob(self, name="blob.bin", content=bytes(range(256)) * 3, content_type="application/octet-stream"):
+        return FileStubClient(download={"ok": True, "name": name, "content_type": content_type, "content": content})
+
+    def _downloads(self, client):
+        return [call for call in client.calls if call["method"] == "DOWNLOAD"]
+
+    def _link_server(self, client):
+        return tronclass_mcp.create_mcp_server(client=client, serve_links=True, streamable_http_path=f"/{self.TOKEN}/mcp")
+
+    def test_base64_chunks_download_once(self):
+        client = self._blob()
+        server = tronclass_mcp.create_mcp_server(client=client)
+        first = _run_tool(server, "download_file", {"upload_id": 1, "mode": "base64", "byte_length": 500})
+        _run_tool(server, "download_file", {"upload_id": 1, "mode": "base64", "byte_offset": first["next_offset"]})
+        _run_tool(server, "download_file", {"upload_id": 1, "mode": "text"})
+        assert len(self._downloads(client)) == 1
+        _run_tool(server, "download_file", {"reference_id": 1, "mode": "base64"})
+        assert len(self._downloads(client)) == 2  # reference 1 is a different file from upload 1
+
+    def test_cache_expires(self, monkeypatch):
+        clock = _FakeClock()
+        monkeypatch.setattr(tronclass_mcp, "_clock", clock)
+        client = self._blob()
+        server = tronclass_mcp.create_mcp_server(client=client)
+        _run_tool(server, "download_file", {"upload_id": 1, "mode": "base64"})
+        clock.now += tronclass_mcp._DEFAULT_DOWNLOAD_CACHE_SECONDS + 1
+        _run_tool(server, "download_file", {"upload_id": 1, "mode": "base64"})
+        assert len(self._downloads(client)) == 2
+
+    def test_failed_download_is_not_cached(self):
+        client = FileStubClient(download={"ok": False, "status": 503, "text": "busy"})
+        server = tronclass_mcp.create_mcp_server(client=client)
+        _run_tool(server, "download_file", {"upload_id": 1})
+        _run_tool(server, "download_file", {"upload_id": 1})
+        assert len(self._downloads(client)) == 2
+
+    def test_cache_can_be_disabled(self, monkeypatch):
+        monkeypatch.setenv("TRONCLASS_DOWNLOAD_CACHE_SECONDS", "0")
+        client = self._blob()
+        server = tronclass_mcp.create_mcp_server(client=client)
+        _run_tool(server, "download_file", {"upload_id": 1, "mode": "base64"})
+        _run_tool(server, "download_file", {"upload_id": 1, "mode": "base64"})
+        assert len(self._downloads(client)) == 2
+
+    def test_store_evicts_oldest_past_byte_cap(self):
+        store = tronclass_mcp._ExpiringStore(ttl=60, max_bytes=10)
+        assert store.put("a", "A", 6) and store.put("b", "B", 6)
+        assert store.get("a") is None and store.get("b") == "B"
+        assert not store.put("huge", "H", 11)
+
+    def test_link_mode_needs_http_transport(self):
+        server = tronclass_mcp.create_mcp_server(client=self._blob())
+        with pytest.raises(Exception, match="HTTP transport"):
+            _run_tool(server, "download_file", {"upload_id": 1, "mode": "link"})
+
+    def test_link_mode_needs_a_public_url(self):
+        server = self._link_server(self._blob())
+        with pytest.raises(Exception, match="TRONCLASS_PUBLIC_URL"):
+            _run_tool(server, "download_file", {"upload_id": 1, "mode": "link"})
+
+    def test_public_base_url_from_forwarded_headers(self, monkeypatch):
+        ctx = _FakeCtx({"host": "abc.trycloudflare.com", "x-forwarded-proto": "https"})
+        assert tronclass_mcp._public_base_url(ctx) == "https://abc.trycloudflare.com"
+        with pytest.raises(tronclass_mcp.TronClassError):
+            tronclass_mcp._public_base_url(_FakeCtx({"host": "evil.com/path?x=", "x-forwarded-proto": "https"}))
+        monkeypatch.setenv("TRONCLASS_PUBLIC_URL", "https://files.example.com/")
+        assert tronclass_mcp._public_base_url(ctx) == "https://files.example.com"
+
+    def test_link_serves_exact_bytes(self, monkeypatch):
+        from starlette.testclient import TestClient
+
+        monkeypatch.setenv("TRONCLASS_PUBLIC_URL", "https://tunnel.example.com")
+        payload = bytes(range(256)) * 1000
+        client = self._blob(name="作業二 final.xlsx", content=payload)
+        server = self._link_server(client)
+        result = _run_tool(server, "download_file", {"upload_id": 5, "mode": "link"})
+        assert result["url"].startswith("https://tunnel.example.com/dl/")
+        assert self.TOKEN not in result["url"]
+        assert "content_base64" not in result and result["size"] == len(payload)
+        path = result["url"][len("https://tunnel.example.com"):]
+        with TestClient(server.streamable_http_app()) as http:
+            response = http.get(path)
+            assert response.status_code == 200
+            assert response.content == payload
+            assert response.headers["x-content-type-options"] == "nosniff"
+            disposition = response.headers["content-disposition"]
+            assert disposition.startswith("attachment;") and "UTF-8''" in disposition
+            assert http.get(path).status_code == 200  # usable more than once (link previews)
+            bad = path.split("/")
+            bad[2] = "not-a-ticket"
+            assert http.get("/".join(bad)).status_code == 404
+
+    def test_link_expires(self, monkeypatch):
+        from starlette.testclient import TestClient
+
+        clock = _FakeClock()
+        monkeypatch.setattr(tronclass_mcp, "_clock", clock)
+        monkeypatch.setenv("TRONCLASS_PUBLIC_URL", "https://tunnel.example.com")
+        server = self._link_server(self._blob())
+        result = _run_tool(server, "download_file", {"upload_id": 5, "mode": "link"})
+        path = result["url"][len("https://tunnel.example.com"):]
+        clock.now += result["expires_in_seconds"] + 1
+        with TestClient(server.streamable_http_app()) as http:
+            assert http.get(path).status_code == 404
+
+    def test_link_survives_cache_expiry(self, monkeypatch):
+        from starlette.testclient import TestClient
+
+        clock = _FakeClock()
+        monkeypatch.setattr(tronclass_mcp, "_clock", clock)
+        monkeypatch.setenv("TRONCLASS_PUBLIC_URL", "https://tunnel.example.com")
+        monkeypatch.setenv("TRONCLASS_DOWNLOAD_CACHE_SECONDS", "10")
+        server = self._link_server(self._blob(content=b"hello"))
+        result = _run_tool(server, "download_file", {"upload_id": 5, "mode": "link"})
+        clock.now += 60
+        with TestClient(server.streamable_http_app()) as http:
+            assert http.get(result["url"][len("https://tunnel.example.com"):]).content == b"hello"
+
+    def test_repeat_links_reuse_one_ticket(self, monkeypatch):
+        clock = _FakeClock()
+        monkeypatch.setattr(tronclass_mcp, "_clock", clock)
+        monkeypatch.setenv("TRONCLASS_PUBLIC_URL", "https://tunnel.example.com")
+        server = self._link_server(self._blob())
+        first = _run_tool(server, "download_file", {"upload_id": 5, "mode": "link"})
+        clock.now += 100
+        again = _run_tool(server, "download_file", {"upload_id": 5, "mode": "link"})
+        other = _run_tool(server, "download_file", {"upload_id": 6, "mode": "link"})
+        assert again["url"] == first["url"] and other["url"] != first["url"]
+
+    def test_link_tool_schema_hides_context(self):
+        tool = tronclass_mcp.create_mcp_server(client=self._blob())._tool_manager.get_tool("download_file")
+        assert "ctx" not in tool.parameters["properties"]
 
 
 class TestServerInfo:

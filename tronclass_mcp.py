@@ -11,16 +11,18 @@ import json
 import logging
 import os
 import re
+import secrets
 import sys
 import threading
 import time
 import zipfile
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.parse import parse_qs, unquote, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 
 import requests
 
@@ -30,17 +32,20 @@ logger = logging.getLogger("tronclass.mcp")
 
 _MCP_SERVER_AVAILABLE = False
 try:
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.fastmcp import Context, FastMCP
     from mcp.types import ImageContent, TextContent
 
     _MCP_SERVER_AVAILABLE = True
 except ImportError:
     FastMCP = None  # type: ignore[assignment,misc]
+    Context = None  # type: ignore[assignment,misc]
 
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 # Newest first. server_info shows these so a client can tell when it needs to reconnect.
 _CHANGELOG = [
+    "0.3.0: download_file caches fetched files for a few minutes, so base64 chunks no longer re-download "
+    "the whole file; new mode='link' (HTTP transport) returns a temporary URL that serves the raw file.",
     "0.2.0: strip response headers (no session token in results); toolsets (read/student/all); "
     "raw_api GET-only by default; slim + paginated activities, courses default to the current semester; "
     "forum, course bulletin, read-status, what's-due and URL-resolver tools; download_file renders PDF pages, "
@@ -58,6 +63,10 @@ _DEFAULT_GROUP_LIMIT = 100
 _MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 _DEFAULT_MAX_OUTPUT_CHARS = 90_000
 _DEFAULT_BASE64_CHUNK = 60_000
+_DEFAULT_DOWNLOAD_CACHE_SECONDS = 600
+_DEFAULT_DOWNLOAD_LINK_SECONDS = 900
+_DOWNLOAD_STORE_MAX_BYTES = 200 * 1024 * 1024
+_DOWNLOAD_ROUTE_PREFIX = "/dl"
 _MAX_PAGE_IMAGES = 8
 _ERROR_TEXT_CHARS = 2_000
 # FJU and most TronClass deployments this server targets are in Taiwan (UTC+8).
@@ -133,6 +142,95 @@ def _env_bool(name: str, default: bool) -> bool:
     if value is None:
         return default
     return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, default))
+    except ValueError:
+        return default
+
+
+# Indirection so tests can move time forward.
+_clock = time.monotonic
+
+
+class _ExpiringStore:
+    """Thread-safe in-memory map whose entries expire after ttl seconds.
+
+    The total size is capped at max_bytes; the oldest entries are dropped first, and an
+    entry larger than the cap is not stored at all.
+    """
+
+    def __init__(self, ttl: float, max_bytes: int = _DOWNLOAD_STORE_MAX_BYTES):
+        self.ttl = ttl
+        self.max_bytes = max_bytes
+        self._entries: "OrderedDict[Any, tuple[float, int, Any]]" = OrderedDict()
+        self._size = 0
+        self._lock = threading.Lock()
+
+    def put(self, key: Any, value: Any, size: int) -> bool:
+        if self.ttl <= 0 or size > self.max_bytes:
+            return False
+        with self._lock:
+            self._drop(key)
+            self._entries[key] = (_clock() + self.ttl, size, value)
+            self._size += size
+            self._prune()
+        return True
+
+    def get(self, key: Any) -> Any:
+        with self._lock:
+            self._prune()
+            entry = self._entries.get(key)
+            return entry[2] if entry else None
+
+    def _drop(self, key: Any) -> None:
+        entry = self._entries.pop(key, None)
+        if entry:
+            self._size -= entry[1]
+
+    def _prune(self) -> None:
+        now = _clock()
+        for key in [key for key, (expires, _, _) in self._entries.items() if expires <= now]:
+            self._drop(key)
+        while self._size > self.max_bytes and self._entries:
+            self._drop(next(iter(self._entries)))
+
+
+def _safe_filename(name: str) -> str:
+    return re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", Path(name).name).strip() or "download"
+
+
+def _content_disposition(name: str) -> str:
+    """attachment header that survives non-ASCII names (latin-1-only header values)."""
+    fallback = re.sub(r'[^\x20-\x7e]|["\\]', "_", name) or "download"
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+def _public_base_url(ctx: Any) -> str:
+    """Public origin for download links: TRONCLASS_PUBLIC_URL, else the incoming request's host.
+
+    Tunnels and reverse proxies (cloudflared, Caddy, nginx) keep the public Host header and
+    set X-Forwarded-Proto, so the request tells us how the client reached the server.
+    """
+    configured = os.getenv("TRONCLASS_PUBLIC_URL", "").strip().rstrip("/")
+    if configured:
+        return configured
+    request = None
+    if ctx is not None:
+        try:
+            request = ctx.request_context.request
+        except ValueError:
+            request = None
+    headers = getattr(request, "headers", None)
+    if not headers:
+        raise TronClassError("Cannot tell this server's public URL. Set TRONCLASS_PUBLIC_URL, e.g. https://my-tunnel.example.com.")
+    scheme = (headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
+    host = (headers.get("x-forwarded-host") or headers.get("host") or "").split(",")[0].strip()
+    if scheme not in ("http", "https") or not host or not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", host):
+        raise TronClassError("Cannot tell this server's public URL. Set TRONCLASS_PUBLIC_URL, e.g. https://my-tunnel.example.com.")
+    return f"{scheme}://{host}"
 
 
 def _is_textual(content_type: str) -> bool:
@@ -1343,6 +1441,7 @@ def create_mcp_server(
     client: Optional[TronClassClient] = None,
     *,
     toolset: Optional[str] = None,
+    serve_links: bool = False,
     **settings: Any,
 ) -> "FastMCP":
     """Build the MCP server.
@@ -1353,6 +1452,9 @@ def create_mcp_server(
                 notes, personal calendar events, mark read. (default)
       all     - adds instructor/admin tools (create/delete activities, exams, bulletins,
                 resource groups, timetables) and unrestricted raw_api methods.
+
+    serve_links adds the HTTP route behind download_file(mode="link"); only the HTTP
+    transport sets it, since stdio has no listener to serve the file from.
     """
     if not _MCP_SERVER_AVAILABLE:
         raise ImportError(
@@ -1374,6 +1476,56 @@ def create_mcp_server(
         **settings,
     )
     tron = client or TronClassClient()
+    # Fetched files, so paging through base64 chunks or switching modes does not download
+    # the same file again. Cleared after TRONCLASS_DOWNLOAD_CACHE_SECONDS (0 disables).
+    download_cache = _ExpiringStore(_env_int("TRONCLASS_DOWNLOAD_CACHE_SECONDS", _DEFAULT_DOWNLOAD_CACHE_SECONDS))
+    # Tickets for mode="link". Each holds its own reference to the bytes, so a live link
+    # keeps working after the cache drops the file.
+    download_links = _ExpiringStore(_env_int("TRONCLASS_DOWNLOAD_LINK_SECONDS", _DEFAULT_DOWNLOAD_LINK_SECONDS))
+
+    # Source -> its live ticket, so asking for a link to the same file again reuses (and
+    # extends) one ticket instead of holding another copy against the memory cap.
+    link_tickets: dict[tuple[str, Any], str] = {}
+
+    def file_key(upload_id: Optional[int], reference_id: Optional[int], url: Optional[str]) -> tuple[str, Any]:
+        if url is not None:
+            return ("url", url)
+        if upload_id is not None:
+            return ("upload", upload_id)
+        return ("reference", reference_id)
+
+    def fetch_file(upload_id: Optional[int], reference_id: Optional[int], url: Optional[str]) -> dict[str, Any]:
+        key = file_key(upload_id, reference_id, url)
+        cached = download_cache.get(key)
+        if cached is not None:
+            return cached
+        if url is not None:
+            downloaded = tron.download_url(url)
+        else:
+            downloaded = tron.download_upload(upload_id=upload_id, reference_id=reference_id)
+        if downloaded.get("ok"):
+            download_cache.put(key, downloaded, len(downloaded["content"]))
+        return downloaded
+
+    if serve_links:
+        from starlette.requests import Request
+        from starlette.responses import PlainTextResponse, Response
+
+        @mcp.custom_route(_DOWNLOAD_ROUTE_PREFIX + "/{ticket}/{filename:path}", methods=["GET", "HEAD"], include_in_schema=False)
+        async def serve_download(request: Request) -> Response:
+            entry = download_links.get(request.path_params["ticket"])
+            if entry is None:
+                return PlainTextResponse("Link not found or expired.", status_code=404, headers={"Cache-Control": "no-store"})
+            return Response(
+                entry["content"],
+                media_type=entry["content_type"],
+                headers={
+                    "Content-Disposition": _content_disposition(entry["name"]),
+                    "X-Content-Type-Options": "nosniff",
+                    "Cache-Control": "no-store",
+                    "Referrer-Policy": "no-referrer",
+                },
+            )
 
     def tool(tier: str = "read") -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         def register(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -2186,6 +2338,7 @@ def create_mcp_server(
         byte_offset: int = 0,
         byte_length: int = _DEFAULT_BASE64_CHUNK,
         save_to_download_dir: bool = False,
+        ctx: Optional[Context] = None,
     ):
         """Fetch a TronClass file; the server downloads the bytes itself (no signed-link fetching needed).
 
@@ -2199,6 +2352,10 @@ def create_mcp_server(
           pages  - PDF: render pages as images (diagrams, scans, slides); PPTX: the pictures on the slides.
                    Up to 8 per call; choose with pages, e.g. "1-4" or "2,5".
           base64 - raw bytes as base64 in chunks: byte_offset/byte_length, follow next_offset.
+          link   - a temporary URL that serves the raw, unmodified file (HTTP transport only).
+                   Anyone with the URL can download the file until it expires; fetch it with
+                   curl/wget or open it in a browser. Best for large or binary files.
+        Fetched files are cached for a few minutes, so later chunks or modes do not download again.
         pages also limits text extraction for PDF/PPTX. save_to_download_dir writes the file into
         TRONCLASS_DOWNLOAD_DIR on the server machine.
         """
@@ -2206,12 +2363,15 @@ def create_mcp_server(
         if sum(given) != 1:
             raise TronClassError("Pass exactly one of upload_id, reference_id or url.")
         mode = mode.lower().strip()
-        if mode not in ("auto", "text", "pages", "base64"):
-            raise TronClassError("mode must be auto, text, pages or base64.")
-        if url is not None:
-            downloaded = tron.download_url(url)
-        else:
-            downloaded = tron.download_upload(upload_id=upload_id, reference_id=reference_id)
+        if mode not in ("auto", "text", "pages", "base64", "link"):
+            raise TronClassError("mode must be auto, text, pages, base64 or link.")
+        if mode == "link" and not serve_links:
+            raise TronClassError(
+                "mode='link' needs the HTTP transport (--transport http). Use mode='base64', "
+                "or save_to_download_dir=True when the server runs on your machine."
+            )
+        link_base = _public_base_url(ctx) if mode == "link" else None
+        downloaded = fetch_file(upload_id, reference_id, url)
         if not downloaded.get("ok"):
             return _json(downloaded)
         content: bytes = downloaded["content"]
@@ -2231,10 +2391,31 @@ def create_mcp_server(
                 raise TronClassError("Set TRONCLASS_DOWNLOAD_DIR to enable saving downloads.")
             target_dir = Path(download_dir).expanduser().resolve()
             target_dir.mkdir(parents=True, exist_ok=True)
-            safe_name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", Path(name).name) or "download"
-            target = target_dir / safe_name
+            target = target_dir / _safe_filename(name)
             target.write_bytes(content)
             info["saved_to"] = str(target)
+
+        if mode == "link":
+            source = file_key(upload_id, reference_id, url)
+            ticket = link_tickets.get(source)
+            if ticket is None or download_links.get(ticket) is None:
+                ticket = secrets.token_urlsafe(32)
+                if len(link_tickets) > 1000:  # only forgets reuse; issued links stay valid
+                    link_tickets.clear()
+                link_tickets[source] = ticket
+            entry = {"name": name, "content_type": content_type or "application/octet-stream", "content": content}
+            if not download_links.put(ticket, entry, len(content)):
+                raise TronClassError("Download links are disabled (TRONCLASS_DOWNLOAD_LINK_SECONDS is 0).")
+            expires_at = datetime.now(timezone.utc) + timedelta(seconds=download_links.ttl)
+            info.update(
+                {
+                    "url": f"{link_base}{_DOWNLOAD_ROUTE_PREFIX}/{ticket}/{quote(_safe_filename(name), safe='')}",
+                    "expires_in_seconds": download_links.ttl,
+                    "expires_at": expires_at.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                    "note": "Anyone with this URL can download the file until it expires.",
+                }
+            )
+            return _json(info)
 
         if mode == "base64":
             start = max(0, byte_offset)
@@ -2276,7 +2457,7 @@ def create_mcp_server(
                     blocks.append(TextContent(type="text", text=f"slide {number}: {media}"))
                     blocks.append(ImageContent(type="image", data=base64.b64encode(data).decode(), mimeType=mime))
                 return blocks
-            raise TronClassError("mode='pages' supports PDF and PPTX files. Use mode='base64' for other binaries.")
+            raise TronClassError("mode='pages' supports PDF and PPTX files. Use mode='base64' or 'link' for other binaries.")
 
         image_type = _IMAGE_TYPES.get(suffix) or (content_type if content_type.startswith("image/") else None)
         if image_type and mode == "auto":
@@ -2306,7 +2487,7 @@ def create_mcp_server(
             if is_pdf:
                 info["hint"] = "Diagrams and images are not in the text; call again with mode='pages' to see pages."
         else:
-            info["note"] = "No text extraction for this format. Use mode='base64' to get the bytes."
+            info["note"] = "No text extraction for this format. Use mode='base64' or 'link' to get the bytes."
         return _json(info)
 
     @tool("student")
@@ -2477,6 +2658,7 @@ def run_mcp_server(
         host=host,
         port=port,
         streamable_http_path=f"/{token}/mcp",
+        serve_links=True,
         stateless_http=True,
         # The public hostname of a tunnel or reverse proxy is not known ahead of time;
         # the secret path is what guards the endpoint.

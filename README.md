@@ -12,7 +12,7 @@ A local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server 
 - Toolsets: `read`, `student` (default) or `all`, so a student server does not carry instructor/admin write tools.
 - A "what's due" view across courses (homework, forums, questionnaires, exams), forum reading, course bulletins and read status.
 - Slim, paginated results with plain-text descriptions, plus an explicit notice instead of silent truncation for oversized output.
-- `download_file` returns text, xlsx rows per sheet, rendered PDF pages, pictures from PPTX slides, or real base64 in chunks.
+- `download_file` returns text, xlsx rows per sheet, rendered PDF pages, pictures from PPTX slides, real base64 in chunks, or (over HTTP) a temporary link to the raw file.
 - `raw_api` escape hatch for authenticated `/api/*` calls, GET-only unless writes are explicitly allowed.
 - Built-in frontend-discovered endpoint catalog: 248 endpoint patterns across 107 groups.
 - File upload and homework submission helpers.
@@ -61,6 +61,9 @@ Settings can come from the environment or from a `.env` file (copy `.env.example
 | `TRONCLASS_TOOLSET` | No | `student` | `read` (read-only tools), `student` (adds upload/submit homework, peer review, notes, personal calendar, mark read) or `all` (adds instructor/admin tools and unrestricted `raw_api`). Also `--toolset`. |
 | `TRONCLASS_RAW_API_WRITE_ALLOW` | No | — | Comma-separated `METHOD /api/path` patterns (`*` wildcard) that `raw_api` may call besides GET, e.g. `POST /api/topics/*/replies`. |
 | `TRONCLASS_DOWNLOAD_HOSTS` | No | TronClass host + `*.` its institution domain | Hosts `download_file(url=...)` may fetch, comma-separated; `*.example.edu` matches subdomains. |
+| `TRONCLASS_DOWNLOAD_CACHE_SECONDS` | No | `600` | How long `download_file` keeps a fetched file in memory. The cache and the download links each hold up to 200 MB; the oldest entries are dropped first. `0` disables the cache. |
+| `TRONCLASS_DOWNLOAD_LINK_SECONDS` | No | `900` | How long a `download_file(mode="link")` URL works. `0` disables links. |
+| `TRONCLASS_PUBLIC_URL` | No | from the request's `Host` / `X-Forwarded-Proto` | Public origin used in download links, e.g. `https://my-tunnel.example.com`. Set it if your proxy rewrites the Host header. |
 | `TRONCLASS_MAX_OUTPUT_CHARS` | No | `90000` | Results larger than this are replaced by an `output_truncated` notice with a preview. |
 | `TRONCLASS_MCP_TRANSPORT` | No | `stdio` | `stdio` for local clients, `http` for remote clients such as claude.ai. |
 | `TRONCLASS_MCP_HOST` | No | `127.0.0.1` | HTTP bind address. |
@@ -147,6 +150,8 @@ claude.ai connects to remote MCP servers over Streamable HTTP, so the server has
 
 Files on your computer are not visible to a remote server, so from claude.ai use `upload_file_content` (base64 content) instead of `upload_file` (local path).
 
+To get a course file as-is, call `download_file` with `mode="link"`. It returns a URL under `/dl/...` on the same public host. The link expires after 15 minutes and does not contain your MCP token. If a reverse proxy forwards only `/<token>/mcp`, also forward `/dl/`. A Cloudflare quick tunnel forwards everything.
+
 ### Hermes Agent
 
 Add a server entry to `~/.hermes/config.yaml`, then restart Hermes:
@@ -209,7 +214,7 @@ Posting forum replies has no named tool yet; see [Known gaps](#known-gaps).
 | Tool | Description |
 |---|---|
 | `list_activity_files` / `list_course_files` | Attached files. Pass an entry's `download_file_args` straight to `download_file`. |
-| `download_file` | Fetch by `reference_id`, `upload_id` or `url` (signed links such as `mediaelearn2`); the server downloads the bytes itself. `mode`: `auto` (text; xlsx rows per sheet; images), `text`, `pages` (PDF pages rendered as images, PPTX slide pictures; up to 8 per call via `pages="1-4"`), `base64` (byte ranges via `byte_offset`/`next_offset`). |
+| `download_file` | Fetch by `reference_id`, `upload_id` or `url` (signed links such as `mediaelearn2`); the server downloads the bytes itself. `mode`: `auto` (text; xlsx rows per sheet; images), `text`, `pages` (PDF pages rendered as images, PPTX slide pictures; up to 8 per call via `pages="1-4"`), `base64` (byte ranges via `byte_offset`/`next_offset`), `link` (HTTP transport only: a temporary URL that serves the raw file; anyone with the URL can download it until it expires). Fetched files are cached for a few minutes, so later chunks and modes don't download them again. |
 | `upload_file` / `upload_file_content` (**student**) | Upload a local file or base64 content; returns `upload.id`. |
 | `submit_homework_uploads` (**student**) | Submit upload IDs to a homework activity (the activity ID from `list_course_activities`). |
 
