@@ -115,6 +115,7 @@ Examples:
 - `list_course_activities`
 - `get_homework`
 - `upload_file`
+- `create_upload_link` (remote clients: one-time URL for `curl -T`)
 - `submit_homework_uploads`
 - `list_peer_review_todos`
 - `get_peer_submission`

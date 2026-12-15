@@ -203,6 +203,8 @@ def _clear_env(monkeypatch):
     monkeypatch.delenv("TRONCLASS_PUBLIC_URL", raising=False)
     monkeypatch.delenv("TRONCLASS_DOWNLOAD_CACHE_SECONDS", raising=False)
     monkeypatch.delenv("TRONCLASS_DOWNLOAD_LINK_SECONDS", raising=False)
+    monkeypatch.delenv("TRONCLASS_UPLOAD_LINK_SECONDS", raising=False)
+    monkeypatch.delenv("TRONCLASS_UPLOAD_MAX_MB", raising=False)
 
 
 class TestCatalogHelpers:
@@ -1185,6 +1187,191 @@ class TestDownloadCacheAndLinks:
 
     def test_link_tool_schema_hides_context(self):
         tool = tronclass_mcp.create_mcp_server(client=self._blob())._tool_manager.get_tool("download_file")
+        assert "ctx" not in tool.parameters["properties"]
+
+
+class _UploadRecorder:
+    def __init__(self, results=None):
+        self.calls = []
+        self.results = list(results or [])
+
+    def __call__(self, content, name, *, parent_type=None, parent_id=0, source=""):
+        self.calls.append({"content": content, "name": name, "parent_type": parent_type, "parent_id": parent_id, "source": source})
+        if self.results:
+            result = self.results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        return {"ok": True, "upload": {"id": 9001, "name": name}}
+
+
+class TestUploadLinkRoute:
+    """The upload route without the MCP SDK: plain Starlette around _upload_route_handler."""
+
+    def _app(self, tickets, recorder, max_bytes=1024):
+        from starlette.applications import Starlette
+        from starlette.routing import Route
+
+        handler = tronclass_mcp._upload_route_handler(tickets, recorder, max_bytes)
+        return Starlette(routes=[Route(tronclass_mcp._UPLOAD_ROUTE_PREFIX + "/{ticket}", handler, methods=["PUT", "POST"])])
+
+    def _ticket(self, tickets, name="HW5.pdf"):
+        ticket, _ = tickets.create({"name": name, "parent_type": None, "parent_id": 0, "source": ""})
+        return ticket
+
+    def test_put_uploads_raw_body_once(self):
+        from starlette.testclient import TestClient
+
+        tickets = tronclass_mcp._UploadTickets(ttl=60)
+        recorder = _UploadRecorder()
+        ticket = self._ticket(tickets)
+        payload = bytes(range(256)) * 3
+        with TestClient(self._app(tickets, recorder)) as http:
+            response = http.put(f"/ul/{ticket}", content=payload)
+            assert response.status_code == 200, response.text
+            assert response.json()["upload_id"] == 9001
+            assert response.headers["cache-control"] == "no-store"
+            assert recorder.calls == [{"content": payload, "name": "HW5.pdf", "parent_type": None, "parent_id": 0, "source": ""}]
+            assert http.put(f"/ul/{ticket}", content=b"again").status_code == 410
+        assert len(recorder.calls) == 1
+        status = tickets.status(ticket)
+        assert status["state"] == "done" and status["result"]["upload"]["id"] == 9001
+
+    def test_post_with_data_binary_works(self):
+        from starlette.testclient import TestClient
+
+        tickets = tronclass_mcp._UploadTickets(ttl=60)
+        recorder = _UploadRecorder()
+        ticket = self._ticket(tickets)
+        with TestClient(self._app(tickets, recorder)) as http:
+            response = http.post(f"/ul/{ticket}", content=b"%PDF-1.7", headers={"Content-Type": "application/octet-stream"})
+        assert response.status_code == 200 and recorder.calls[0]["content"] == b"%PDF-1.7"
+
+    def test_unknown_and_expired_tickets_are_404(self, monkeypatch):
+        from starlette.testclient import TestClient
+
+        clock = _FakeClock()
+        monkeypatch.setattr(tronclass_mcp, "_clock", clock)
+        tickets = tronclass_mcp._UploadTickets(ttl=60)
+        recorder = _UploadRecorder()
+        ticket = self._ticket(tickets)
+        with TestClient(self._app(tickets, recorder)) as http:
+            assert http.put("/ul/not-a-ticket", content=b"x").status_code == 404
+            clock.now += 61
+            assert http.put(f"/ul/{ticket}", content=b"x").status_code == 404
+            assert http.get(f"/ul/{ticket}").status_code == 405
+        assert recorder.calls == []
+
+    def test_refusals_keep_the_link_usable(self):
+        from starlette.testclient import TestClient
+
+        tickets = tronclass_mcp._UploadTickets(ttl=60)
+        recorder = _UploadRecorder()
+        ticket = self._ticket(tickets)
+        with TestClient(self._app(tickets, recorder, max_bytes=10)) as http:
+            assert http.put(f"/ul/{ticket}", content=b"x" * 11).status_code == 413
+            assert http.put(f"/ul/{ticket}", content=b"").status_code == 400
+            multipart = http.post(f"/ul/{ticket}", files={"file": ("a.pdf", b"abc")})
+            assert multipart.status_code == 415
+            assert http.put(f"/ul/{ticket}", content=b"ok").status_code == 200
+        assert [call["content"] for call in recorder.calls] == [b"ok"]
+
+    def test_streamed_body_over_limit_without_length_is_refused(self):
+        from starlette.testclient import TestClient
+
+        tickets = tronclass_mcp._UploadTickets(ttl=60)
+        recorder = _UploadRecorder()
+        ticket = self._ticket(tickets)
+
+        def chunks():
+            for _ in range(5):
+                yield b"x" * 4
+
+        with TestClient(self._app(tickets, recorder, max_bytes=10)) as http:
+            assert http.put(f"/ul/{ticket}", content=chunks()).status_code == 413
+        assert recorder.calls == [] and tickets.status(ticket)["state"] == "pending"
+
+    def test_tronclass_failure_lets_the_client_retry(self):
+        from starlette.testclient import TestClient
+
+        tickets = tronclass_mcp._UploadTickets(ttl=60)
+        recorder = _UploadRecorder(results=[
+            {"ok": False, "stage": "upload_binary", "status": 503},
+            tronclass_mcp.TronClassError("network down"),
+        ])
+        ticket = self._ticket(tickets)
+        with TestClient(self._app(tickets, recorder)) as http:
+            assert http.put(f"/ul/{ticket}", content=b"pdf").status_code == 502
+            assert tickets.status(ticket)["state"] == "pending"
+            assert http.put(f"/ul/{ticket}", content=b"pdf").status_code == 502
+            assert "network down" in tickets.status(ticket)["last_error"]
+            assert http.put(f"/ul/{ticket}", content=b"pdf").status_code == 200
+        assert len(recorder.calls) == 3
+
+    def test_pending_tickets_are_capped(self):
+        tickets = tronclass_mcp._UploadTickets(ttl=60, max_pending=2)
+        self._ticket(tickets)
+        self._ticket(tickets)
+        with pytest.raises(tronclass_mcp.TronClassError, match="still unused"):
+            self._ticket(tickets)
+
+    def test_disabled_when_ttl_is_zero(self):
+        with pytest.raises(tronclass_mcp.TronClassError, match="disabled"):
+            tronclass_mcp._UploadTickets(ttl=0).create({"name": "a"})
+
+    def test_tickets_are_long_and_random(self):
+        tickets = tronclass_mcp._UploadTickets(ttl=60, max_pending=50)
+        made = {self._ticket(tickets) for _ in range(20)}
+        assert len(made) == 20 and all(len(ticket) >= 40 for ticket in made)
+
+    def test_max_mb_env(self, monkeypatch):
+        monkeypatch.setenv("TRONCLASS_UPLOAD_MAX_MB", "5")
+        assert tronclass_mcp._upload_max_bytes() == 5 * 1024 * 1024
+        monkeypatch.delenv("TRONCLASS_UPLOAD_MAX_MB")
+        assert tronclass_mcp._upload_max_bytes() == tronclass_mcp._DEFAULT_UPLOAD_MAX_MB * 1024 * 1024
+
+
+class TestUploadLinkTools:
+    TOKEN = "mcp-secret-token"
+
+    def _server(self, client, serve_links=True):
+        return tronclass_mcp.create_mcp_server(client=client, serve_links=serve_links, streamable_http_path=f"/{self.TOKEN}/mcp")
+
+    def test_needs_http_transport(self):
+        server = tronclass_mcp.create_mcp_server(client=StubClient())
+        with pytest.raises(Exception, match="HTTP transport"):
+            _run_tool(server, "create_upload_link", {"name": "HW.pdf"})
+
+    def test_link_upload_then_status(self, monkeypatch):
+        from starlette.testclient import TestClient
+
+        monkeypatch.setenv("TRONCLASS_PUBLIC_URL", "https://tunnel.example.com")
+        client = StubClient()
+        server = self._server(client)
+        link = _run_tool(server, "create_upload_link", {"name": "OS_HW5.pdf", "parent_type": "homework", "parent_id": 7})
+        assert link["upload_url"].startswith("https://tunnel.example.com/ul/")
+        assert self.TOKEN not in link["upload_url"]
+        pending = _run_tool(server, "get_upload_link_status", {"upload_url": link["upload_url"]})
+        assert pending["state"] == "pending" and pending["upload_id"] is None
+        payload = b"%PDF" + bytes(range(256)) * 100
+        with TestClient(server.streamable_http_app()) as http:
+            response = http.put(link["upload_url"][len("https://tunnel.example.com"):], content=payload)
+        assert response.status_code == 200 and response.json()["upload_id"] == 124
+        assert client.calls[-1] == {
+            "method": "UPLOAD_BYTES",
+            "content": payload,
+            "name": "OS_HW5.pdf",
+            "parent_type": "homework",
+            "parent_id": 7,
+            "source": "",
+        }
+        done = _run_tool(server, "get_upload_link_status", {"upload_url": link["upload_url"]})
+        assert done["state"] == "done" and done["upload_id"] == 124
+
+    def test_tools_are_student_tier_and_hide_context(self):
+        names = {tool.name for tool in tronclass_mcp.create_mcp_server(client=StubClient(), toolset="read")._tool_manager.list_tools()}
+        assert "create_upload_link" not in names and "get_upload_link_status" not in names
+        tool = tronclass_mcp.create_mcp_server(client=StubClient())._tool_manager.get_tool("create_upload_link")
         assert "ctx" not in tool.parameters["properties"]
 
 
