@@ -46,7 +46,9 @@ __version__ = "0.4.0"
 _CHANGELOG = [
     "0.4.0: create_upload_link (HTTP transport) returns a one-time URL that a remote client PUTs a file to "
     "(e.g. curl -T), so large files reach TronClass without base64 in a tool call; get_upload_link_status "
-    "reads the result back.",
+    "reads the result back. raw_api can POST/PUT/PATCH/DELETE in the student toolset, takes list bodies, "
+    "full TronClass URLs and JSON-encoded object params, and never follows a redirect off the TronClass host "
+    "with the session; get_homework falls back to the activity endpoint.",
     "0.3.0: download_file caches fetched files for a few minutes, so base64 chunks no longer re-download "
     "the whole file; new mode='link' (HTTP transport) returns a temporary URL that serves the raw file.",
     "0.2.0: strip response headers (no session token in results); toolsets (read/student/all); "
@@ -733,7 +735,7 @@ class TronClassClient:
         path: str,
         *,
         params: Optional[dict[str, Any]] = None,
-        json_body: Optional[dict[str, Any]] = None,
+        json_body: Any = None,
         form_body: Optional[dict[str, Any]] = None,
         headers: Optional[dict[str, str]] = None,
         retry_on_auth: bool = True,
@@ -751,6 +753,7 @@ class TronClassClient:
             json_body=json_body,
             form_body=form_body,
             headers=headers,
+            allow_redirects=False,
         )
         if response.status_code == 401 and retry_on_auth:
             logger.info("Session expired; refreshing TronClass login")
@@ -762,7 +765,28 @@ class TronClassClient:
                 json_body=json_body,
                 form_body=form_body,
                 headers=headers,
+                allow_redirects=False,
             )
+        # Follow redirects by hand: requests would resend the x-session-id header to any host
+        # a redirect names. Same-host GET redirects are followed; anything else is reported.
+        base = urlsplit(self.config.base_url)
+        for _ in range(5):
+            if response.status_code not in (301, 302, 303, 307, 308):
+                break
+            location = urljoin(self.config.base_url + "/" + path.lstrip("/"), response.headers.get("Location", ""))
+            target = urlsplit(location)
+            same_host = (target.scheme, (target.hostname or "").lower(), target.port) == (
+                base.scheme, (base.hostname or "").lower(), base.port
+            )
+            if not same_host or not target.path.startswith("/api/") or method.upper() not in ("GET", "HEAD"):
+                return {
+                    "status": response.status_code,
+                    "ok": False,
+                    "redirect": location if not same_host else target.path + (f"?{target.query}" if target.query else ""),
+                    "note": "Redirect not followed. For a file link, pass it to download_file(url=...).",
+                }
+            path = target.path + (f"?{target.query}" if target.query else "")
+            response = self._request_once("GET", path, headers=headers, allow_redirects=False)
         return self._normalize_response(response)
 
     def _request_once(
@@ -771,7 +795,7 @@ class TronClassClient:
         path: str,
         *,
         params: Optional[dict[str, Any]] = None,
-        json_body: Optional[dict[str, Any]] = None,
+        json_body: Any = None,
         form_body: Optional[dict[str, Any]] = None,
         headers: Optional[dict[str, str]] = None,
         allow_redirects: bool = True,
@@ -899,6 +923,15 @@ class TronClassClient:
                 return result
             except ValueError:
                 pass
+        if not content_type or "text/" in content_type.lower():
+            # Some endpoints send JSON labelled text/html or with no type at all.
+            stripped = (response.text or "").lstrip()
+            if stripped[:1] in ("{", "["):
+                try:
+                    result["data"] = json.loads(stripped)
+                    return result
+                except ValueError:
+                    pass
         if _is_textual(content_type) or not content_type:
             text = response.text
             if not response.ok:
@@ -1583,8 +1616,65 @@ def _resolve_toolset(toolset: Optional[str]) -> str:
     return value
 
 
+_RAW_API_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
+# Account and session endpoints raw_api never calls, whatever the toolset.
+_RAW_API_BLOCKED = ("/api/cas-login*", "*password*", "*/logout*", "/api/session*")
+
+
+def _raw_writes_open(toolset: str) -> bool:
+    """student and all may write through raw_api unless TRONCLASS_RAW_API_READ_ONLY is set."""
+    if toolset == "read":
+        return False
+    return not _env_bool("TRONCLASS_RAW_API_READ_ONLY", False)
+
+
+def _raw_api_target(path: str, base_url: str) -> tuple[str, dict[str, Any]]:
+    """Accept '/api/x', 'api/x' or a full URL on the TronClass host; return (path, query params)."""
+    path = (path or "").strip()
+    query: dict[str, Any] = {}
+    if "://" in path or path.startswith("//"):
+        parts = urlsplit(path if "://" in path else "https:" + path)
+        base = urlsplit(base_url)
+        if (parts.hostname or "").lower() != (base.hostname or "").lower():
+            raise TronClassError(f"raw_api only calls the TronClass host ({base.hostname}).")
+        path = parts.path
+        query = {key: values[0] if len(values) == 1 else values for key, values in parse_qs(parts.query).items()}
+    else:
+        path = path.split("#", 1)[0]
+        if "?" in path:
+            path, raw_query = path.split("?", 1)
+            query = {key: values[0] if len(values) == 1 else values for key, values in parse_qs(raw_query).items()}
+        if not path.startswith("/"):
+            path = "/" + path
+    lowered = path.lower()
+    if ".." in path or "%2e" in lowered or "%2f" in lowered or "%5c" in lowered or "\\" in path or "//" in path:
+        raise TronClassError("raw_api paths may not contain '..', '//', backslashes or encoded slashes.")
+    if not path.startswith("/api/"):
+        raise TronClassError("raw_api paths must start with /api/.")
+    if any(fnmatch.fnmatchcase(lowered, pattern) for pattern in _RAW_API_BLOCKED):
+        raise TronClassError("raw_api does not call login, logout, session or password endpoints.")
+    return path, query
+
+
+def _raw_api_params(params: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """TronClass expects lowercase booleans and JSON-encoded objects (e.g. conditions={...})."""
+    if not params:
+        return params
+    encoded: dict[str, Any] = {}
+    for key, value in params.items():
+        if isinstance(value, bool):
+            encoded[key] = "true" if value else "false"
+        elif isinstance(value, dict) or (isinstance(value, list) and any(isinstance(item, (dict, list)) for item in value)):
+            encoded[key] = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        elif value is None:
+            continue
+        else:
+            encoded[key] = value
+    return encoded
+
+
 def _raw_write_allowed(method: str, path: str, toolset: str) -> bool:
-    if toolset == "all":
+    if toolset == "all" or _raw_writes_open(toolset):
         return True
     rules = os.getenv("TRONCLASS_RAW_API_WRITE_ALLOW", "")
     target = f"{method.upper()} {path.split('?', 1)[0]}"
@@ -1609,9 +1699,9 @@ def create_mcp_server(
     """Build the MCP server.
 
     toolset (or TRONCLASS_TOOLSET) decides which tools exist:
-      read    - read-only tools; raw_api is GET-only.
+      read    - read-only tools; raw_api is GET-only (plus TRONCLASS_RAW_API_WRITE_ALLOW).
       student - read + what a student account can do: upload/submit homework, peer review,
-                notes, personal calendar events, mark read. (default)
+                notes, personal calendar events, mark read, and raw_api writes. (default)
       all     - adds instructor/admin tools (create/delete activities, exams, bulletins,
                 resource groups, timetables) and unrestricted raw_api methods.
 
@@ -1733,7 +1823,7 @@ def create_mcp_server(
                 "toolset": active_toolset,
                 "tool_count": len(mcp._tool_manager.list_tools()),
                 "raw_api_writes": "allowed"
-                if active_toolset == "all"
+                if active_toolset == "all" or _raw_writes_open(active_toolset)
                 else ("allow-list" if os.getenv("TRONCLASS_RAW_API_WRITE_ALLOW") else "blocked (GET only)"),
                 "base_url": config.base_url,
                 "credentials_configured": bool(config.username and config.password),
@@ -1772,24 +1862,46 @@ def create_mcp_server(
         path: str,
         method: str = "GET",
         params: Optional[dict[str, Any]] = None,
-        json_body: Optional[dict[str, Any]] = None,
+        json_body: Optional[Any] = None,
         form_body: Optional[dict[str, Any]] = None,
     ) -> str:
-        """Call an authenticated TronClass /api endpoint that no named tool covers.
+        """Call any authenticated TronClass /api endpoint that no named tool covers.
 
-        GET only unless the server runs with TRONCLASS_TOOLSET=all or the method+path matches
-        TRONCLASS_RAW_API_WRITE_ALLOW. Binary responses are not decoded; use download_file.
+        path: '/api/activities/123', or a full TronClass URL (its query string becomes params).
+        method: GET, POST, PUT, PATCH, DELETE (HEAD too). Writes work in the student and all
+          toolsets; the read toolset is GET-only unless TRONCLASS_RAW_API_WRITE_ALLOW lists the call.
+        params: query string. Booleans become true/false; objects (e.g. conditions) are JSON-encoded.
+        json_body: JSON request body, an object or a list. form_body: form fields instead of JSON.
+        Use endpoint_catalog to find paths. Homework, exams and other activities are usually
+        /api/activities/{id}. The result has status, ok and data (parsed JSON) or text; binary
+        files are not decoded, use download_file. Writes act on the real account, so only send
+        what the user asked for.
         """
-        method = method.upper().strip()
-        if ".." in path or "%2e" in path.lower():
-            raise TronClassError("raw_api paths may not contain '..'.")
-        if method != "GET" and not _raw_write_allowed(method, path, active_toolset):
+        method = (method or "GET").upper().strip()
+        if method not in _RAW_API_METHODS:
+            raise TronClassError(f"method must be one of {', '.join(_RAW_API_METHODS)}.")
+        path, url_query = _raw_api_target(path, tron.config.base_url)
+        if method not in ("GET", "HEAD") and not _raw_write_allowed(method, path, active_toolset):
             raise TronClassError(
                 f"raw_api is read-only on this server ({method} {path} refused). "
                 "Use a named tool, or ask the server owner to allow it via TRONCLASS_RAW_API_WRITE_ALLOW "
-                "(e.g. 'POST /api/topics/*/replies') or TRONCLASS_TOOLSET=all."
+                "(e.g. 'POST /api/topics/*/replies') or the student/all toolset."
             )
-        return _json(tron.request(method, path, params=params, json_body=json_body, form_body=form_body))
+        if json_body is not None and form_body is not None:
+            raise TronClassError("Pass json_body or form_body, not both.")
+        if isinstance(json_body, str):
+            try:
+                json_body = json.loads(json_body)
+            except ValueError as exc:
+                raise TronClassError(f"json_body is a string that is not valid JSON: {exc}") from exc
+        merged = {**url_query, **(params or {})} or None
+        result = tron.request(method, path, params=_raw_api_params(merged), json_body=json_body, form_body=form_body)
+        if isinstance(result, dict) and result.get("status") == 404:
+            result.setdefault(
+                "hint",
+                "Not found. Check the path with endpoint_catalog; many items (homework, exams) live at /api/activities/{id}.",
+            )
+        return _json(result)
 
     @tool()
     def resolve_url(url: str) -> str:
@@ -2226,8 +2338,14 @@ def create_mcp_server(
 
     @tool()
     def get_homework(homework_id: int) -> str:
-        """Fetch homework details by ID."""
-        return _tool_call(tron, "GET", _item_path("/api/homework", homework_id))
+        """Fetch homework details by ID (the homework's activity ID works)."""
+        result = tron.request("GET", _item_path("/api/homework", homework_id))
+        if result.get("status") == 404:
+            # On FJU the homework ID shown in lists is the activity ID; /api/homework/{id} 404s for it.
+            fallback = tron.request("GET", _item_path("/api/activities", homework_id))
+            if fallback.get("ok"):
+                return _json({**fallback, "source": f"/api/activities/{homework_id}"})
+        return _json(result)
 
     @tool("all")
     def update_homework(homework_id: int, body: dict[str, Any]) -> str:

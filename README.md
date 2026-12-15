@@ -13,7 +13,7 @@ A local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server 
 - A "what's due" view across courses (homework, forums, questionnaires, exams), forum reading, course bulletins and read status.
 - Slim, paginated results with plain-text descriptions, plus an explicit notice instead of silent truncation for oversized output.
 - `download_file` returns text, xlsx rows per sheet, rendered PDF pages, pictures from PPTX slides, real base64 in chunks, or (over HTTP) a temporary link to the raw file.
-- `raw_api` escape hatch for authenticated `/api/*` calls, GET-only unless writes are explicitly allowed.
+- `raw_api` escape hatch for authenticated `/api/*` calls: GET/POST/PUT/PATCH/DELETE with JSON (object or list) or form bodies in the `student` toolset, GET-only in `read`. Accepts full TronClass URLs, never leaves the TronClass host, and never follows a redirect elsewhere with the session.
 - Built-in frontend-discovered endpoint catalog: 248 endpoint patterns across 107 groups.
 - File upload and homework submission helpers, including one-time upload links (`create_upload_link`) so a remote client can send large files with `curl` instead of base64.
 - Peer-review / mutual-evaluation helpers.
@@ -59,7 +59,8 @@ Settings can come from the environment or from a `.env` file (copy `.env.example
 | `TRONCLASS_API_USER_AGENT` | No | mobile/common UA | User-Agent for TronClass API requests. |
 | `TRONCLASS_DOWNLOAD_DIR` | No | — | Folder where `download_file` may save files. Saving is disabled when unset. |
 | `TRONCLASS_TOOLSET` | No | `student` | `read` (read-only tools), `student` (adds upload/submit homework, peer review, notes, personal calendar, mark read) or `all` (adds instructor/admin tools and unrestricted `raw_api`). Also `--toolset`. |
-| `TRONCLASS_RAW_API_WRITE_ALLOW` | No | — | Comma-separated `METHOD /api/path` patterns (`*` wildcard) that `raw_api` may call besides GET, e.g. `POST /api/topics/*/replies`. |
+| `TRONCLASS_RAW_API_READ_ONLY` | No | `false` | Set to `true` to make `raw_api` GET-only in the `student` toolset too. |
+| `TRONCLASS_RAW_API_WRITE_ALLOW` | No | — | For GET-only setups (`read` toolset or `TRONCLASS_RAW_API_READ_ONLY`): comma-separated `METHOD /api/path` patterns (`*` wildcard) that `raw_api` may still call, e.g. `POST /api/topics/*/replies`. |
 | `TRONCLASS_DOWNLOAD_HOSTS` | No | TronClass host + `*.` its institution domain | Hosts `download_file(url=...)` may fetch, comma-separated; `*.example.edu` matches subdomains. |
 | `TRONCLASS_DOWNLOAD_CACHE_SECONDS` | No | `600` | How long `download_file` keeps a fetched file in memory. The cache and the download links each hold up to 200 MB; the oldest entries are dropped first. `0` disables the cache. |
 | `TRONCLASS_DOWNLOAD_LINK_SECONDS` | No | `900` | How long a `download_file(mode="link")` URL works. `0` disables links. |
@@ -196,7 +197,7 @@ The toolset decides which tools are registered. Tools marked **student** need `T
 | `auth_status` | Log in if needed and return the authenticated session summary. |
 | `resolve_url` | Turn a pasted TronClass link into course/activity/topic/exam/file IDs and look them up. |
 | `endpoint_catalog` / `endpoint_groups` | Browse the frontend-discovered endpoint catalog. |
-| `raw_api` | Call an authenticated `/api` endpoint no named tool covers. GET-only unless allowed (see configuration). |
+| `raw_api` | Call an authenticated `/api` endpoint no named tool covers: `path` (or a full TronClass URL), `method`, `params` (booleans sent as `true`/`false`, objects JSON-encoded), `json_body` (object or list) or `form_body`. Writes in the `student`/`all` toolsets; login, logout, session and password endpoints are refused. A 404 comes with a hint (most items live at `/api/activities/{id}`). |
 
 ### What's due, courses and activities
 
@@ -248,7 +249,7 @@ Posting forum replies has no named tool yet; see [Known gaps](#known-gaps).
 
 ## Known gaps
 
-- **Forum replies:** the reply endpoint has not been verified, so there is no `post_forum_reply` tool. To keep posting through `raw_api`, allow exactly that call with `TRONCLASS_RAW_API_WRITE_ALLOW`. `POST /api/topics/*/replies` is a likely pattern but unverified; use the method and path that actually worked.
+- **Forum replies:** the reply endpoint has not been verified, so there is no `post_forum_reply` tool. Post through `raw_api` (the `student` toolset allows writes; on a GET-only setup allow exactly that call with `TRONCLASS_RAW_API_WRITE_ALLOW`). `POST /api/topics/*/replies` is a likely pattern but unverified; use the method and path that actually worked.
 - **Class timetable:** `/api/calendar-timetables` returns 404 for FJU student accounts and courses carry no schedule (`classroom_schedule` is null), so there is no timetable tool.
 - **`list_course_activities` 404s:** TronClass has intermittently returned 404 for valid courses. The tool retries once and returns a clear error with a hint.
 

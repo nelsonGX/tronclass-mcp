@@ -205,6 +205,7 @@ def _clear_env(monkeypatch):
     monkeypatch.delenv("TRONCLASS_DOWNLOAD_LINK_SECONDS", raising=False)
     monkeypatch.delenv("TRONCLASS_UPLOAD_LINK_SECONDS", raising=False)
     monkeypatch.delenv("TRONCLASS_UPLOAD_MAX_MB", raising=False)
+    monkeypatch.delenv("TRONCLASS_RAW_API_READ_ONLY", raising=False)
 
 
 class TestCatalogHelpers:
@@ -278,6 +279,55 @@ class TestClientLogin:
         assert client.session_id == "SID-two"
         request_calls = [call for call in session.calls if call[0] == "GET" and call[1].endswith("/api/todos")]
         assert len(request_calls) == 2
+
+    def _logged_in_client(self, responses):
+        session = FakeSession(responses=responses)
+        client = tronclass_mcp.TronClassClient(
+            tronclass_mcp.TronClassConfig(username="user", password="pass"),
+            session=session,
+        )
+        client._session_id = "SID"
+        return client, session
+
+    def test_request_does_not_follow_redirects_off_host(self):
+        client, session = self._logged_in_client([
+            FakeResponse(status_code=302, headers={"Location": "https://evil.example.com/steal"}, content_type=None),
+        ])
+        result = client.request("GET", "/api/x")
+        assert result["ok"] is False and result["redirect"] == "https://evil.example.com/steal"
+        assert len(session.calls) == 1
+        assert session.calls[0][2]["allow_redirects"] is False
+
+    def test_request_follows_same_host_api_redirects(self):
+        client, session = self._logged_in_client([
+            FakeResponse(status_code=301, headers={"Location": "/api/y?page=2"}, content_type=None),
+            FakeResponse(status_code=200, json_data={"done": True}),
+        ])
+        result = client.request("GET", "/api/x")
+        assert result["data"] == {"done": True}
+        assert session.calls[1][1].endswith("/api/y?page=2")
+
+    def test_request_does_not_replay_writes_on_redirect(self):
+        client, session = self._logged_in_client([
+            FakeResponse(status_code=302, headers={"Location": "/api/y"}, content_type=None),
+        ])
+        result = client.request("POST", "/api/x", json_body={"a": 1})
+        assert result["ok"] is False and result["redirect"] == "/api/y"
+        assert len(session.calls) == 1
+
+    def test_json_labelled_as_html_is_parsed(self):
+        response = FakeResponse(status_code=200, text='{"a": 1}', content_type="text/html")
+        assert tronclass_mcp.TronClassClient._normalize_response(response)["data"] == {"a": 1}
+
+    def test_raw_api_helpers(self):
+        path, query = tronclass_mcp._raw_api_target("/api/a?x=1&x=2&y=3#frag", "https://elearn2.fju.edu.tw")
+        assert path == "/api/a" and query == {"x": ["1", "2"], "y": "3"}
+        assert tronclass_mcp._raw_api_params({"b": False, "l": [1, 2], "o": [{"k": 1}]}) == {"b": "false", "l": [1, 2], "o": '[{"k":1}]'}
+        with pytest.raises(tronclass_mcp.TronClassError):
+            tronclass_mcp._raw_api_target("https://elearn2.fju.edu.tw.evil.com/api/a", "https://elearn2.fju.edu.tw")
+        with pytest.raises(tronclass_mcp.TronClassError):
+            tronclass_mcp._raw_api_target("/api/a\\..\\b", "https://elearn2.fju.edu.tw")
+        assert tronclass_mcp._raw_writes_open("student") and not tronclass_mcp._raw_writes_open("read")
 
     def test_request_rejects_non_api_paths(self):
         client = tronclass_mcp.TronClassClient(
@@ -676,9 +726,9 @@ class TestSecurity:
         result = tronclass_mcp.TronClassClient._normalize_response(response)
         assert result["text"] == "系統錯誤"
 
-    def test_raw_api_refuses_writes_by_default(self):
+    def test_raw_api_refuses_writes_in_read_toolset(self):
         client = StubClient()
-        server = tronclass_mcp.create_mcp_server(client=client)
+        server = tronclass_mcp.create_mcp_server(client=client, toolset="read")
         with pytest.raises(Exception, match="read-only"):
             _run_tool(server, "raw_api", {"path": "/api/notes", "method": "POST", "json_body": {"a": 1}})
         assert client.calls == []
@@ -691,7 +741,7 @@ class TestSecurity:
     def test_raw_api_write_allow_list(self, monkeypatch):
         monkeypatch.setenv("TRONCLASS_RAW_API_WRITE_ALLOW", "POST /api/topics/*/replies")
         client = StubClient()
-        server = tronclass_mcp.create_mcp_server(client=client)
+        server = tronclass_mcp.create_mcp_server(client=client, toolset="read")
         result = _run_tool(server, "raw_api", {"path": "/api/topics/5/replies", "method": "post", "json_body": {"content": "hi"}})
         assert result["method"] == "POST"
         with pytest.raises(Exception, match="read-only"):
@@ -702,6 +752,63 @@ class TestSecurity:
         server = tronclass_mcp.create_mcp_server(client=client, toolset="all")
         result = _run_tool(server, "raw_api", {"path": "/api/notes", "method": "POST", "json_body": {"a": 1}})
         assert result["method"] == "POST"
+
+    def test_raw_api_writes_in_student_toolset(self, monkeypatch):
+        client = StubClient()
+        server = tronclass_mcp.create_mcp_server(client=client)
+        result = _run_tool(server, "raw_api", {"path": "/api/topics/5/replies", "method": "POST", "json_body": {"content": "hi"}})
+        assert result["method"] == "POST" and result["json_body"] == {"content": "hi"}
+        listed = _run_tool(server, "raw_api", {"path": "/api/exams/batch-delete", "method": "PUT", "json_body": [1, 2]})
+        assert listed["json_body"] == [1, 2]
+        monkeypatch.setenv("TRONCLASS_RAW_API_READ_ONLY", "true")
+        with pytest.raises(Exception, match="read-only"):
+            _run_tool(server, "raw_api", {"path": "/api/notes", "method": "POST", "json_body": {"a": 1}})
+
+    def test_raw_api_paths_urls_and_params(self):
+        client = StubClient()
+        server = tronclass_mcp.create_mcp_server(client=client)
+        result = _run_tool(server, "raw_api", {
+            "path": "https://elearn2.fju.edu.tw/api/my-courses?page=2",
+            "params": {"conditions": {"status": ["ongoing"]}, "showAll": True, "skip": None},
+        })
+        assert result["path"] == "/api/my-courses"
+        assert result["params"] == {"page": "2", "conditions": '{"status":["ongoing"]}', "showAll": "true"}
+        assert _run_tool(server, "raw_api", {"path": "api/todos"})["path"] == "/api/todos"
+        for bad in (
+            "https://evil.example.com/api/todos",
+            "//evil.example.com/api/todos",
+            "/api/x/%2e%2e/cas",
+            "/api//evil",
+            "/cas/v1/tickets",
+            "/api/cas-login",
+            "/api/user/check-expired-password",
+            "/api/logout",
+        ):
+            with pytest.raises(Exception):
+                _run_tool(server, "raw_api", {"path": bad})
+        with pytest.raises(Exception, match="method"):
+            _run_tool(server, "raw_api", {"path": "/api/todos", "method": "TRACE"})
+
+    def test_raw_api_404_hint(self):
+        class NotFound(StubClient):
+            def request(self, method, path, params=None, json_body=None, form_body=None):
+                return {"status": 404, "ok": False, "data": {"message": "未找到資源"}}
+
+        result = _run_tool(tronclass_mcp.create_mcp_server(client=NotFound()), "raw_api", {"path": "/api/homework/1"})
+        assert "/api/activities/" in result["hint"]
+
+    def test_get_homework_falls_back_to_activity(self):
+        class Routes(StubClient):
+            def request(self, method, path, params=None, json_body=None, form_body=None):
+                self.calls.append(path)
+                if path.startswith("/api/homework/"):
+                    return {"status": 404, "ok": False, "data": {"message": "未找到資源"}}
+                return {"status": 200, "ok": True, "data": {"id": 3216811, "type": "homework"}}
+
+        client = Routes()
+        result = _run_tool(tronclass_mcp.create_mcp_server(client=client), "get_homework", {"homework_id": 3216811})
+        assert result["data"]["id"] == 3216811 and result["source"] == "/api/activities/3216811"
+        assert client.calls == ["/api/homework/3216811", "/api/activities/3216811"]
 
     def test_toolsets_control_registered_tools(self):
         names = {
