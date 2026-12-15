@@ -339,6 +339,51 @@ class TestClientLogin:
 
 
 @pytest.mark.skipif(not tronclass_mcp._MCP_SERVER_AVAILABLE, reason="mcp package not installed")
+class _SubmitClient(tronclass_mcp.TronClassClient):
+    def __init__(self, first_ok=True):
+        super().__init__(tronclass_mcp.TronClassConfig(username="u", password="p"), session=FakeSession())
+        self.first_ok = first_ok
+        self.sent = []
+
+    def auth_status(self):
+        return {"user_id": 482135}
+
+    def request(self, method, path, *, params=None, json_body=None, form_body=None, **kwargs):
+        self.sent.append((method, path, json_body))
+        if method == "POST" and path.endswith("/submissions"):
+            return {"ok": self.first_ok, "status": 201 if self.first_ok else 500}
+        return {"ok": True, "status": 200, "data": {"id": 1}}
+
+
+class TestSubmitHomework:
+    def test_posts_web_app_body_to_submissions(self):
+        client = _SubmitClient()
+        result = client.submit_homework_uploads(3216811, [38808787, "38808706"])
+        assert result["ok"] is True
+        posts = [call for call in client.sent if call[0] == "POST"]
+        assert posts == [(
+            "POST",
+            "/api/course/activities/3216811/submissions",
+            {
+                "comment": "",
+                "uploads": [38808787, 38808706],
+                "slides": [],
+                "is_draft": False,
+                "mode": "normal",
+                "other_resources": [],
+                "uploads_in_rich_text": [],
+            },
+        )]
+        assert client.sent[-1] == ("GET", "/api/course/activities/3216811/students/482135/submission", None)
+
+    def test_falls_back_to_legacy_endpoint(self):
+        client = _SubmitClient(first_ok=False)
+        result = client.submit_homework_uploads(7, [1], draft=True)
+        posts = [call for call in client.sent if call[0] == "POST"]
+        assert posts[1] == ("POST", "/api/course/activities/7/students/482135/submission", {"comment": "", "uploads": [{"id": 1}], "is_draft": True})
+        assert result["ok"] is True and result["result"]["first_attempt"]["status"] == 500
+
+
 class TestFileHelpers:
     def test_collect_uploads_walks_nested_activities(self):
         data = {
