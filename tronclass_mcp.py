@@ -41,9 +41,11 @@ except ImportError:
     Context = None  # type: ignore[assignment,misc]
 
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 # Newest first. server_info shows these so a client can tell when it needs to reconnect.
 _CHANGELOG = [
+    "0.4.1: submit_homework_uploads posts to /api/course/activities/{id}/submissions with the web app's body "
+    "(the per-student endpoint returned 500).",
     "0.4.0: create_upload_link (HTTP transport) returns a one-time URL that a remote client PUTs a file to "
     "(e.g. curl -T), so large files reach TronClass without base64 in a tool call; get_upload_link_status "
     "reads the result back. raw_api can POST/PUT/PATCH/DELETE in the student toolset, takes list bodies, "
@@ -551,30 +553,35 @@ class TronClassClient:
         draft: bool = False,
         user_id: Optional[int] = None,
     ) -> dict[str, Any]:
-        """Submit already-uploaded resource IDs to a homework activity."""
+        """Submit already-uploaded resource IDs to a homework activity.
+
+        Sends what the TronClass web app sends: POST /api/course/activities/{id}/submissions
+        with upload IDs as plain integers. The older per-student endpoint
+        (/students/{user_id}/submission with [{"id": ...}]) answers 500 on FJU, so it is only
+        tried if the first call fails.
+        """
         status = self.auth_status()
         submitter_id = user_id or status.get("user_id")
         if not submitter_id:
             raise TronClassError("Cannot submit homework because authenticated user_id is unknown.")
-        current = self.request("GET", f"/api/course/activities/{activity_id}/students/{submitter_id}/submission")
-        uploads = []
-        for upload_id in upload_ids:
-            uploads.append({"id": upload_id})
-        body = {"comment": comment, "uploads": uploads, "is_draft": draft}
-        result = self.request(
-            "POST",
-            f"/api/course/activities/{activity_id}/students/{submitter_id}/submission",
-            json_body=body,
-        )
+        submission_path = f"/api/course/activities/{activity_id}/students/{submitter_id}/submission"
+        current = self.request("GET", submission_path)
+        ids = [int(upload_id) for upload_id in upload_ids]
+        body = {
+            "comment": comment,
+            "uploads": ids,
+            "slides": [],
+            "is_draft": draft,
+            "mode": "normal",
+            "other_resources": [],
+            "uploads_in_rich_text": [],
+        }
+        result = self.request("POST", f"/api/course/activities/{activity_id}/submissions", json_body=body)
         if not result.get("ok"):
-            # Some TronClass deployments require PUT for resubmission. Return both attempts for diagnostics.
-            put_result = self.request(
-                "PUT",
-                f"/api/course/activities/{activity_id}/students/{submitter_id}/submission",
-                json_body=body,
-            )
-            result = {"ok": bool(put_result.get("ok")), "post_result": result, "put_result": put_result}
-        verify = self.request("GET", f"/api/course/activities/{activity_id}/students/{submitter_id}/submission")
+            legacy_body = {"comment": comment, "uploads": [{"id": upload_id} for upload_id in ids], "is_draft": draft}
+            legacy = self.request("POST", submission_path, json_body=legacy_body)
+            result = {"ok": bool(legacy.get("ok")), "first_attempt": result, "legacy_attempt": legacy}
+        verify = self.request("GET", submission_path)
         return {"ok": bool(result.get("ok")), "submission": verify.get("data"), "result": result, "previous": current.get("data")}
 
     def list_peer_review_todos(self) -> dict[str, Any]:
