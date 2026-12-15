@@ -41,9 +41,14 @@ except ImportError:
     Context = None  # type: ignore[assignment,misc]
 
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 # Newest first. server_info shows these so a client can tell when it needs to reconnect.
 _CHANGELOG = [
+    "0.4.0: create_upload_link (HTTP transport) returns a one-time URL that a remote client PUTs a file to "
+    "(e.g. curl -T), so large files reach TronClass without base64 in a tool call; get_upload_link_status "
+    "reads the result back. raw_api can POST/PUT/PATCH/DELETE in the student toolset, takes list bodies, "
+    "full TronClass URLs and JSON-encoded object params, and never follows a redirect off the TronClass host "
+    "with the session; get_homework falls back to the activity endpoint.",
     "0.3.0: download_file caches fetched files for a few minutes, so base64 chunks no longer re-download "
     "the whole file; new mode='link' (HTTP transport) returns a temporary URL that serves the raw file.",
     "0.2.0: strip response headers (no session token in results); toolsets (read/student/all); "
@@ -67,6 +72,10 @@ _DEFAULT_DOWNLOAD_CACHE_SECONDS = 600
 _DEFAULT_DOWNLOAD_LINK_SECONDS = 900
 _DOWNLOAD_STORE_MAX_BYTES = 200 * 1024 * 1024
 _DOWNLOAD_ROUTE_PREFIX = "/dl"
+_DEFAULT_UPLOAD_LINK_SECONDS = 900
+_DEFAULT_UPLOAD_MAX_MB = 100
+_MAX_PENDING_UPLOAD_LINKS = 20
+_UPLOAD_ROUTE_PREFIX = "/ul"
 _MAX_PAGE_IMAGES = 8
 _ERROR_TEXT_CHARS = 2_000
 # FJU and most TronClass deployments this server targets are in Taiwan (UTC+8).
@@ -231,6 +240,161 @@ def _public_base_url(ctx: Any) -> str:
     if scheme not in ("http", "https") or not host or not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", host):
         raise TronClassError("Cannot tell this server's public URL. Set TRONCLASS_PUBLIC_URL, e.g. https://my-tunnel.example.com.")
     return f"{scheme}://{host}"
+
+
+class _UploadTickets:
+    """One-time upload tickets for create_upload_link.
+
+    A ticket is pending until a PUT/POST claims it, then done (the TronClass upload result is
+    kept for get_upload_link_status). A failed upload puts the ticket back to pending so the
+    client can retry the same URL. Tickets expire after ttl seconds whatever their state, and
+    at most max_pending unused tickets exist at once.
+    """
+
+    def __init__(self, ttl: float, max_pending: int = _MAX_PENDING_UPLOAD_LINKS):
+        self.ttl = ttl
+        self.max_pending = max_pending
+        self._entries: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
+
+    def create(self, target: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        if self.ttl <= 0:
+            raise TronClassError("Upload links are disabled (TRONCLASS_UPLOAD_LINK_SECONDS is 0).")
+        with self._lock:
+            self._prune()
+            pending = sum(1 for entry in self._entries.values() if entry["state"] == "pending")
+            if pending >= self.max_pending:
+                raise TronClassError(
+                    f"{pending} upload links are still unused. Use or let them expire (up to "
+                    f"{int(self.ttl)} s) before creating more."
+                )
+            ticket = secrets.token_urlsafe(32)
+            entry = {"state": "pending", "expires": _clock() + self.ttl, "target": dict(target), "result": None}
+            self._entries[ticket] = entry
+            return ticket, dict(entry)
+
+    def claim(self, ticket: str) -> tuple[str, Optional[dict[str, Any]]]:
+        """Atomically move a pending ticket to uploading. Returns (state, target)."""
+        with self._lock:
+            self._prune()
+            entry = self._entries.get(ticket)
+            if entry is None:
+                return "missing", None
+            if entry["state"] != "pending":
+                return entry["state"], None
+            entry["state"] = "uploading"
+            return "claimed", dict(entry["target"])
+
+    def release(self, ticket: str, error: Optional[str] = None) -> None:
+        with self._lock:
+            entry = self._entries.get(ticket)
+            if entry is not None and entry["state"] == "uploading":
+                entry["state"] = "pending"
+                entry["last_error"] = error
+
+    def finish(self, ticket: str, result: dict[str, Any]) -> None:
+        with self._lock:
+            entry = self._entries.get(ticket)
+            if entry is not None:
+                entry["state"] = "done"
+                entry["result"] = result
+
+    def status(self, ticket: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            self._prune()
+            entry = self._entries.get(ticket)
+            if entry is None:
+                return None
+            return {
+                "state": entry["state"],
+                "target": dict(entry["target"]),
+                "result": entry["result"],
+                "last_error": entry.get("last_error"),
+                "expires_in_seconds": max(0, int(entry["expires"] - _clock())),
+            }
+
+    def _prune(self) -> None:
+        now = _clock()
+        for ticket in [ticket for ticket, entry in self._entries.items() if entry["expires"] <= now]:
+            del self._entries[ticket]
+
+
+def _upload_max_bytes() -> int:
+    return max(1, _env_int("TRONCLASS_UPLOAD_MAX_MB", _DEFAULT_UPLOAD_MAX_MB)) * 1024 * 1024
+
+
+def _upload_route_handler(tickets: _UploadTickets, upload_bytes: Callable[..., dict[str, Any]], max_bytes: int):
+    """Starlette handler for PUT/POST {_UPLOAD_ROUTE_PREFIX}/{ticket}.
+
+    The request body is the raw file (curl -T / --data-binary). The ticket is a 256-bit
+    random secret bound to the file name and parent chosen when it was created, so the
+    uploader only supplies bytes. Kept module-level so it can be tested without the MCP SDK.
+    """
+    from starlette.concurrency import run_in_threadpool
+    from starlette.requests import ClientDisconnect, Request
+    from starlette.responses import JSONResponse, Response
+
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
+
+    def reply(status: int, body: dict[str, Any]) -> Response:
+        return JSONResponse(body, status_code=status, headers=headers)
+
+    async def serve_upload(request: Request) -> Response:
+        ticket = request.path_params["ticket"]
+        state, target = tickets.claim(ticket)
+        if state == "missing":
+            return reply(404, {"ok": False, "error": "Upload link not found or expired."})
+        if state == "uploading":
+            return reply(409, {"ok": False, "error": "An upload to this link is already in progress."})
+        if state == "done":
+            return reply(410, {"ok": False, "error": "This upload link was already used. Call get_upload_link_status for its result."})
+        assert target is not None
+
+        def refuse(status: int, error: str) -> Response:
+            tickets.release(ticket, error)
+            return reply(status, {"ok": False, "error": error})
+
+        content_type = request.headers.get("content-type", "").lower()
+        if content_type.startswith("multipart/"):
+            return refuse(415, "Send the raw file as the request body (curl -T FILE URL), not a multipart form (-F).")
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) > max_bytes:
+                    return refuse(413, f"File is larger than the {max_bytes} byte limit (TRONCLASS_UPLOAD_MAX_MB).")
+            except ValueError:
+                return refuse(400, "Invalid Content-Length.")
+        body = bytearray()
+        try:
+            async for chunk in request.stream():
+                body.extend(chunk)
+                if len(body) > max_bytes:
+                    return refuse(413, f"File is larger than the {max_bytes} byte limit (TRONCLASS_UPLOAD_MAX_MB).")
+        except ClientDisconnect:
+            tickets.release(ticket, "Client disconnected before the upload finished.")
+            return Response(status_code=400, headers=headers)
+        if not body:
+            return refuse(400, "Empty body. Send the file as the request body, e.g. curl -T FILE URL.")
+        try:
+            result = await run_in_threadpool(
+                upload_bytes,
+                bytes(body),
+                target["name"],
+                parent_type=target.get("parent_type"),
+                parent_id=target.get("parent_id", 0),
+                source=target.get("source", ""),
+            )
+        except Exception as exc:  # TronClass/network failure: let the client retry the same link
+            logger.warning("upload link: TronClass upload failed: %s", exc)
+            return refuse(502, f"TronClass upload failed: {type(exc).__name__}: {exc}")
+        if not result.get("ok"):
+            tickets.release(ticket, f"TronClass upload failed at stage {result.get('stage')}.")
+            return reply(502, {**result, "note": "Nothing was stored; the same link can be retried until it expires."})
+        tickets.finish(ticket, result)
+        upload = result.get("upload") or {}
+        return reply(200, {"ok": True, "upload_id": upload.get("id"), "name": upload.get("name"), "size": len(body), "result": result})
+
+    return serve_upload
 
 
 def _is_textual(content_type: str) -> bool:
@@ -571,7 +735,7 @@ class TronClassClient:
         path: str,
         *,
         params: Optional[dict[str, Any]] = None,
-        json_body: Optional[dict[str, Any]] = None,
+        json_body: Any = None,
         form_body: Optional[dict[str, Any]] = None,
         headers: Optional[dict[str, str]] = None,
         retry_on_auth: bool = True,
@@ -589,6 +753,7 @@ class TronClassClient:
             json_body=json_body,
             form_body=form_body,
             headers=headers,
+            allow_redirects=False,
         )
         if response.status_code == 401 and retry_on_auth:
             logger.info("Session expired; refreshing TronClass login")
@@ -600,7 +765,28 @@ class TronClassClient:
                 json_body=json_body,
                 form_body=form_body,
                 headers=headers,
+                allow_redirects=False,
             )
+        # Follow redirects by hand: requests would resend the x-session-id header to any host
+        # a redirect names. Same-host GET redirects are followed; anything else is reported.
+        base = urlsplit(self.config.base_url)
+        for _ in range(5):
+            if response.status_code not in (301, 302, 303, 307, 308):
+                break
+            location = urljoin(self.config.base_url + "/" + path.lstrip("/"), response.headers.get("Location", ""))
+            target = urlsplit(location)
+            same_host = (target.scheme, (target.hostname or "").lower(), target.port) == (
+                base.scheme, (base.hostname or "").lower(), base.port
+            )
+            if not same_host or not target.path.startswith("/api/") or method.upper() not in ("GET", "HEAD"):
+                return {
+                    "status": response.status_code,
+                    "ok": False,
+                    "redirect": location if not same_host else target.path + (f"?{target.query}" if target.query else ""),
+                    "note": "Redirect not followed. For a file link, pass it to download_file(url=...).",
+                }
+            path = target.path + (f"?{target.query}" if target.query else "")
+            response = self._request_once("GET", path, headers=headers, allow_redirects=False)
         return self._normalize_response(response)
 
     def _request_once(
@@ -609,7 +795,7 @@ class TronClassClient:
         path: str,
         *,
         params: Optional[dict[str, Any]] = None,
-        json_body: Optional[dict[str, Any]] = None,
+        json_body: Any = None,
         form_body: Optional[dict[str, Any]] = None,
         headers: Optional[dict[str, str]] = None,
         allow_redirects: bool = True,
@@ -737,6 +923,15 @@ class TronClassClient:
                 return result
             except ValueError:
                 pass
+        if not content_type or "text/" in content_type.lower():
+            # Some endpoints send JSON labelled text/html or with no type at all.
+            stripped = (response.text or "").lstrip()
+            if stripped[:1] in ("{", "["):
+                try:
+                    result["data"] = json.loads(stripped)
+                    return result
+                except ValueError:
+                    pass
         if _is_textual(content_type) or not content_type:
             text = response.text
             if not response.ok:
@@ -1421,8 +1616,65 @@ def _resolve_toolset(toolset: Optional[str]) -> str:
     return value
 
 
+_RAW_API_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
+# Account and session endpoints raw_api never calls, whatever the toolset.
+_RAW_API_BLOCKED = ("/api/cas-login*", "*password*", "*/logout*", "/api/session*")
+
+
+def _raw_writes_open(toolset: str) -> bool:
+    """student and all may write through raw_api unless TRONCLASS_RAW_API_READ_ONLY is set."""
+    if toolset == "read":
+        return False
+    return not _env_bool("TRONCLASS_RAW_API_READ_ONLY", False)
+
+
+def _raw_api_target(path: str, base_url: str) -> tuple[str, dict[str, Any]]:
+    """Accept '/api/x', 'api/x' or a full URL on the TronClass host; return (path, query params)."""
+    path = (path or "").strip()
+    query: dict[str, Any] = {}
+    if "://" in path or path.startswith("//"):
+        parts = urlsplit(path if "://" in path else "https:" + path)
+        base = urlsplit(base_url)
+        if (parts.hostname or "").lower() != (base.hostname or "").lower():
+            raise TronClassError(f"raw_api only calls the TronClass host ({base.hostname}).")
+        path = parts.path
+        query = {key: values[0] if len(values) == 1 else values for key, values in parse_qs(parts.query).items()}
+    else:
+        path = path.split("#", 1)[0]
+        if "?" in path:
+            path, raw_query = path.split("?", 1)
+            query = {key: values[0] if len(values) == 1 else values for key, values in parse_qs(raw_query).items()}
+        if not path.startswith("/"):
+            path = "/" + path
+    lowered = path.lower()
+    if ".." in path or "%2e" in lowered or "%2f" in lowered or "%5c" in lowered or "\\" in path or "//" in path:
+        raise TronClassError("raw_api paths may not contain '..', '//', backslashes or encoded slashes.")
+    if not path.startswith("/api/"):
+        raise TronClassError("raw_api paths must start with /api/.")
+    if any(fnmatch.fnmatchcase(lowered, pattern) for pattern in _RAW_API_BLOCKED):
+        raise TronClassError("raw_api does not call login, logout, session or password endpoints.")
+    return path, query
+
+
+def _raw_api_params(params: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """TronClass expects lowercase booleans and JSON-encoded objects (e.g. conditions={...})."""
+    if not params:
+        return params
+    encoded: dict[str, Any] = {}
+    for key, value in params.items():
+        if isinstance(value, bool):
+            encoded[key] = "true" if value else "false"
+        elif isinstance(value, dict) or (isinstance(value, list) and any(isinstance(item, (dict, list)) for item in value)):
+            encoded[key] = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        elif value is None:
+            continue
+        else:
+            encoded[key] = value
+    return encoded
+
+
 def _raw_write_allowed(method: str, path: str, toolset: str) -> bool:
-    if toolset == "all":
+    if toolset == "all" or _raw_writes_open(toolset):
         return True
     rules = os.getenv("TRONCLASS_RAW_API_WRITE_ALLOW", "")
     target = f"{method.upper()} {path.split('?', 1)[0]}"
@@ -1447,9 +1699,9 @@ def create_mcp_server(
     """Build the MCP server.
 
     toolset (or TRONCLASS_TOOLSET) decides which tools exist:
-      read    - read-only tools; raw_api is GET-only.
+      read    - read-only tools; raw_api is GET-only (plus TRONCLASS_RAW_API_WRITE_ALLOW).
       student - read + what a student account can do: upload/submit homework, peer review,
-                notes, personal calendar events, mark read. (default)
+                notes, personal calendar events, mark read, and raw_api writes. (default)
       all     - adds instructor/admin tools (create/delete activities, exams, bulletins,
                 resource groups, timetables) and unrestricted raw_api methods.
 
@@ -1470,6 +1722,8 @@ def create_mcp_server(
             "list_course_activities (slim; include_details for descriptions), list_course_bulletins, "
             "list_forum_categories / list_forum_topics / get_forum_topic, and download_file. "
             "Paste a TronClass link into resolve_url to get its course/activity IDs. "
+            "To hand in a file from a remote client: create_upload_link, send the file to that URL with curl, "
+            "then submit_homework_uploads with the returned upload_id. "
             "Times ending in Z are UTC; *_local fields are Taiwan time (UTC+8). "
             "Use raw_api only when no named tool covers the endpoint."
         ),
@@ -1486,6 +1740,9 @@ def create_mcp_server(
     # Source -> its live ticket, so asking for a link to the same file again reuses (and
     # extends) one ticket instead of holding another copy against the memory cap.
     link_tickets: dict[tuple[str, Any], str] = {}
+    # One-time upload URLs from create_upload_link (HTTP transport only).
+    upload_tickets = _UploadTickets(_env_int("TRONCLASS_UPLOAD_LINK_SECONDS", _DEFAULT_UPLOAD_LINK_SECONDS))
+    upload_max_bytes = _upload_max_bytes()
 
     def file_key(upload_id: Optional[int], reference_id: Optional[int], url: Optional[str]) -> tuple[str, Any]:
         if url is not None:
@@ -1527,6 +1784,10 @@ def create_mcp_server(
                 },
             )
 
+        mcp.custom_route(_UPLOAD_ROUTE_PREFIX + "/{ticket}", methods=["PUT", "POST"], include_in_schema=False)(
+            _upload_route_handler(upload_tickets, lambda *args, **kwargs: tron.upload_bytes(*args, **kwargs), upload_max_bytes)
+        )
+
     def tool(tier: str = "read") -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         def register(fn: Callable[..., Any]) -> Callable[..., Any]:
             if _TOOLSET_RANK[tier] <= _TOOLSET_RANK[active_toolset]:
@@ -1562,7 +1823,7 @@ def create_mcp_server(
                 "toolset": active_toolset,
                 "tool_count": len(mcp._tool_manager.list_tools()),
                 "raw_api_writes": "allowed"
-                if active_toolset == "all"
+                if active_toolset == "all" or _raw_writes_open(active_toolset)
                 else ("allow-list" if os.getenv("TRONCLASS_RAW_API_WRITE_ALLOW") else "blocked (GET only)"),
                 "base_url": config.base_url,
                 "credentials_configured": bool(config.username and config.password),
@@ -1601,24 +1862,46 @@ def create_mcp_server(
         path: str,
         method: str = "GET",
         params: Optional[dict[str, Any]] = None,
-        json_body: Optional[dict[str, Any]] = None,
+        json_body: Optional[Any] = None,
         form_body: Optional[dict[str, Any]] = None,
     ) -> str:
-        """Call an authenticated TronClass /api endpoint that no named tool covers.
+        """Call any authenticated TronClass /api endpoint that no named tool covers.
 
-        GET only unless the server runs with TRONCLASS_TOOLSET=all or the method+path matches
-        TRONCLASS_RAW_API_WRITE_ALLOW. Binary responses are not decoded; use download_file.
+        path: '/api/activities/123', or a full TronClass URL (its query string becomes params).
+        method: GET, POST, PUT, PATCH, DELETE (HEAD too). Writes work in the student and all
+          toolsets; the read toolset is GET-only unless TRONCLASS_RAW_API_WRITE_ALLOW lists the call.
+        params: query string. Booleans become true/false; objects (e.g. conditions) are JSON-encoded.
+        json_body: JSON request body, an object or a list. form_body: form fields instead of JSON.
+        Use endpoint_catalog to find paths. Homework, exams and other activities are usually
+        /api/activities/{id}. The result has status, ok and data (parsed JSON) or text; binary
+        files are not decoded, use download_file. Writes act on the real account, so only send
+        what the user asked for.
         """
-        method = method.upper().strip()
-        if ".." in path or "%2e" in path.lower():
-            raise TronClassError("raw_api paths may not contain '..'.")
-        if method != "GET" and not _raw_write_allowed(method, path, active_toolset):
+        method = (method or "GET").upper().strip()
+        if method not in _RAW_API_METHODS:
+            raise TronClassError(f"method must be one of {', '.join(_RAW_API_METHODS)}.")
+        path, url_query = _raw_api_target(path, tron.config.base_url)
+        if method not in ("GET", "HEAD") and not _raw_write_allowed(method, path, active_toolset):
             raise TronClassError(
                 f"raw_api is read-only on this server ({method} {path} refused). "
                 "Use a named tool, or ask the server owner to allow it via TRONCLASS_RAW_API_WRITE_ALLOW "
-                "(e.g. 'POST /api/topics/*/replies') or TRONCLASS_TOOLSET=all."
+                "(e.g. 'POST /api/topics/*/replies') or the student/all toolset."
             )
-        return _json(tron.request(method, path, params=params, json_body=json_body, form_body=form_body))
+        if json_body is not None and form_body is not None:
+            raise TronClassError("Pass json_body or form_body, not both.")
+        if isinstance(json_body, str):
+            try:
+                json_body = json.loads(json_body)
+            except ValueError as exc:
+                raise TronClassError(f"json_body is a string that is not valid JSON: {exc}") from exc
+        merged = {**url_query, **(params or {})} or None
+        result = tron.request(method, path, params=_raw_api_params(merged), json_body=json_body, form_body=form_body)
+        if isinstance(result, dict) and result.get("status") == 404:
+            result.setdefault(
+                "hint",
+                "Not found. Check the path with endpoint_catalog; many items (homework, exams) live at /api/activities/{id}.",
+            )
+        return _json(result)
 
     @tool()
     def resolve_url(url: str) -> str:
@@ -2055,8 +2338,14 @@ def create_mcp_server(
 
     @tool()
     def get_homework(homework_id: int) -> str:
-        """Fetch homework details by ID."""
-        return _tool_call(tron, "GET", _item_path("/api/homework", homework_id))
+        """Fetch homework details by ID (the homework's activity ID works)."""
+        result = tron.request("GET", _item_path("/api/homework", homework_id))
+        if result.get("status") == 404:
+            # On FJU the homework ID shown in lists is the activity ID; /api/homework/{id} 404s for it.
+            fallback = tron.request("GET", _item_path("/api/activities", homework_id))
+            if fallback.get("ok"):
+                return _json({**fallback, "source": f"/api/activities/{homework_id}"})
+        return _json(result)
 
     @tool("all")
     def update_homework(homework_id: int, body: dict[str, Any]) -> str:
@@ -2272,7 +2561,11 @@ def create_mcp_server(
         parent_id: int = 0,
         source: str = "",
     ) -> str:
-        """Upload a local file into TronClass storage. Returns the upload ID for later submission."""
+        """Upload a file that is on the server's own disk into TronClass storage. Returns the upload ID for later submission.
+
+        Only works when the server runs on the same machine as the file (stdio / local setups).
+        A remote client should call create_upload_link and send the file to the returned URL.
+        """
         return _json(
             tron.upload_file(
                 file_path,
@@ -2291,7 +2584,11 @@ def create_mcp_server(
         parent_id: int = 0,
         source: str = "",
     ) -> str:
-        """Upload base64-encoded file content into TronClass storage. Use this instead of upload_file when the server runs remotely. Returns the upload ID for later submission."""
+        """Upload small base64-encoded file content into TronClass storage. Returns the upload ID for later submission.
+
+        Meant for small files (a few KB) that fit in a tool call. For anything larger with a remote
+        server, use create_upload_link and send the file with curl instead.
+        """
         try:
             content = base64.b64decode(content_base64, validate=True)
         except (binascii.Error, ValueError) as exc:
@@ -2305,6 +2602,61 @@ def create_mcp_server(
                 source=source,
             )
         )
+
+    @tool("student")
+    def create_upload_link(
+        name: str,
+        parent_type: Optional[str] = None,
+        parent_id: int = 0,
+        source: str = "",
+        ctx: Optional[Context] = None,
+    ) -> str:
+        """Get a one-time URL to upload a file of any size into TronClass storage (HTTP transport only).
+
+        Use this when the file is on the client's machine and too big for upload_file_content.
+        Send the raw file as the request body, then pass upload_id to submit_homework_uploads:
+            curl --fail-with-body -T ./answer.pdf "<upload_url>"
+        (PUT; --data-binary @file with POST also works; multipart -F is refused.) The response is
+        JSON with upload_id. The name given here is the name stored in TronClass. The link works
+        once, expires after a few minutes, and only stores the file: it never submits anything.
+        If the response is lost, get_upload_link_status returns the result.
+        """
+        if not serve_links:
+            raise TronClassError(
+                "create_upload_link needs the HTTP transport (--transport http). With a local server use upload_file."
+            )
+        if not name or not name.strip():
+            raise TronClassError("name is required (the file name TronClass will show).")
+        base = _public_base_url(ctx)
+        ticket, entry = upload_tickets.create(
+            {"name": name.strip(), "parent_type": parent_type, "parent_id": parent_id, "source": source}
+        )
+        url = f"{base}{_UPLOAD_ROUTE_PREFIX}/{ticket}"
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=upload_tickets.ttl)
+        return _json(
+            {
+                "ok": True,
+                "upload_url": url,
+                "method": "PUT",
+                "name": name.strip(),
+                "max_bytes": upload_max_bytes,
+                "expires_in_seconds": upload_tickets.ttl,
+                "expires_at": expires_at.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                "example": f'curl --fail-with-body -T ./FILE "{url}"',
+                "next": "Pass the upload_id from the response to submit_homework_uploads.",
+                "note": "One upload per link. Anyone with this URL can store one file in your TronClass storage until it is used or expires.",
+            }
+        )
+
+    @tool("student")
+    def get_upload_link_status(upload_url: str) -> str:
+        """Check a create_upload_link URL: pending, uploading, or done with the TronClass upload ID."""
+        ticket = urlsplit(upload_url).path.rstrip("/").rsplit("/", 1)[-1] if "/" in upload_url else upload_url
+        status = upload_tickets.status(ticket)
+        if status is None:
+            return _json({"ok": False, "state": "missing", "error": "Upload link not found or expired."})
+        upload = (status.get("result") or {}).get("upload") or {}
+        return _json({"ok": True, **status, "upload_id": upload.get("id")})
 
     @tool()
     def list_activity_files(activity_id: int) -> str:

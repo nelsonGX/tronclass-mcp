@@ -203,6 +203,9 @@ def _clear_env(monkeypatch):
     monkeypatch.delenv("TRONCLASS_PUBLIC_URL", raising=False)
     monkeypatch.delenv("TRONCLASS_DOWNLOAD_CACHE_SECONDS", raising=False)
     monkeypatch.delenv("TRONCLASS_DOWNLOAD_LINK_SECONDS", raising=False)
+    monkeypatch.delenv("TRONCLASS_UPLOAD_LINK_SECONDS", raising=False)
+    monkeypatch.delenv("TRONCLASS_UPLOAD_MAX_MB", raising=False)
+    monkeypatch.delenv("TRONCLASS_RAW_API_READ_ONLY", raising=False)
 
 
 class TestCatalogHelpers:
@@ -276,6 +279,55 @@ class TestClientLogin:
         assert client.session_id == "SID-two"
         request_calls = [call for call in session.calls if call[0] == "GET" and call[1].endswith("/api/todos")]
         assert len(request_calls) == 2
+
+    def _logged_in_client(self, responses):
+        session = FakeSession(responses=responses)
+        client = tronclass_mcp.TronClassClient(
+            tronclass_mcp.TronClassConfig(username="user", password="pass"),
+            session=session,
+        )
+        client._session_id = "SID"
+        return client, session
+
+    def test_request_does_not_follow_redirects_off_host(self):
+        client, session = self._logged_in_client([
+            FakeResponse(status_code=302, headers={"Location": "https://evil.example.com/steal"}, content_type=None),
+        ])
+        result = client.request("GET", "/api/x")
+        assert result["ok"] is False and result["redirect"] == "https://evil.example.com/steal"
+        assert len(session.calls) == 1
+        assert session.calls[0][2]["allow_redirects"] is False
+
+    def test_request_follows_same_host_api_redirects(self):
+        client, session = self._logged_in_client([
+            FakeResponse(status_code=301, headers={"Location": "/api/y?page=2"}, content_type=None),
+            FakeResponse(status_code=200, json_data={"done": True}),
+        ])
+        result = client.request("GET", "/api/x")
+        assert result["data"] == {"done": True}
+        assert session.calls[1][1].endswith("/api/y?page=2")
+
+    def test_request_does_not_replay_writes_on_redirect(self):
+        client, session = self._logged_in_client([
+            FakeResponse(status_code=302, headers={"Location": "/api/y"}, content_type=None),
+        ])
+        result = client.request("POST", "/api/x", json_body={"a": 1})
+        assert result["ok"] is False and result["redirect"] == "/api/y"
+        assert len(session.calls) == 1
+
+    def test_json_labelled_as_html_is_parsed(self):
+        response = FakeResponse(status_code=200, text='{"a": 1}', content_type="text/html")
+        assert tronclass_mcp.TronClassClient._normalize_response(response)["data"] == {"a": 1}
+
+    def test_raw_api_helpers(self):
+        path, query = tronclass_mcp._raw_api_target("/api/a?x=1&x=2&y=3#frag", "https://elearn2.fju.edu.tw")
+        assert path == "/api/a" and query == {"x": ["1", "2"], "y": "3"}
+        assert tronclass_mcp._raw_api_params({"b": False, "l": [1, 2], "o": [{"k": 1}]}) == {"b": "false", "l": [1, 2], "o": '[{"k":1}]'}
+        with pytest.raises(tronclass_mcp.TronClassError):
+            tronclass_mcp._raw_api_target("https://elearn2.fju.edu.tw.evil.com/api/a", "https://elearn2.fju.edu.tw")
+        with pytest.raises(tronclass_mcp.TronClassError):
+            tronclass_mcp._raw_api_target("/api/a\\..\\b", "https://elearn2.fju.edu.tw")
+        assert tronclass_mcp._raw_writes_open("student") and not tronclass_mcp._raw_writes_open("read")
 
     def test_request_rejects_non_api_paths(self):
         client = tronclass_mcp.TronClassClient(
@@ -674,9 +726,9 @@ class TestSecurity:
         result = tronclass_mcp.TronClassClient._normalize_response(response)
         assert result["text"] == "系統錯誤"
 
-    def test_raw_api_refuses_writes_by_default(self):
+    def test_raw_api_refuses_writes_in_read_toolset(self):
         client = StubClient()
-        server = tronclass_mcp.create_mcp_server(client=client)
+        server = tronclass_mcp.create_mcp_server(client=client, toolset="read")
         with pytest.raises(Exception, match="read-only"):
             _run_tool(server, "raw_api", {"path": "/api/notes", "method": "POST", "json_body": {"a": 1}})
         assert client.calls == []
@@ -689,7 +741,7 @@ class TestSecurity:
     def test_raw_api_write_allow_list(self, monkeypatch):
         monkeypatch.setenv("TRONCLASS_RAW_API_WRITE_ALLOW", "POST /api/topics/*/replies")
         client = StubClient()
-        server = tronclass_mcp.create_mcp_server(client=client)
+        server = tronclass_mcp.create_mcp_server(client=client, toolset="read")
         result = _run_tool(server, "raw_api", {"path": "/api/topics/5/replies", "method": "post", "json_body": {"content": "hi"}})
         assert result["method"] == "POST"
         with pytest.raises(Exception, match="read-only"):
@@ -700,6 +752,63 @@ class TestSecurity:
         server = tronclass_mcp.create_mcp_server(client=client, toolset="all")
         result = _run_tool(server, "raw_api", {"path": "/api/notes", "method": "POST", "json_body": {"a": 1}})
         assert result["method"] == "POST"
+
+    def test_raw_api_writes_in_student_toolset(self, monkeypatch):
+        client = StubClient()
+        server = tronclass_mcp.create_mcp_server(client=client)
+        result = _run_tool(server, "raw_api", {"path": "/api/topics/5/replies", "method": "POST", "json_body": {"content": "hi"}})
+        assert result["method"] == "POST" and result["json_body"] == {"content": "hi"}
+        listed = _run_tool(server, "raw_api", {"path": "/api/exams/batch-delete", "method": "PUT", "json_body": [1, 2]})
+        assert listed["json_body"] == [1, 2]
+        monkeypatch.setenv("TRONCLASS_RAW_API_READ_ONLY", "true")
+        with pytest.raises(Exception, match="read-only"):
+            _run_tool(server, "raw_api", {"path": "/api/notes", "method": "POST", "json_body": {"a": 1}})
+
+    def test_raw_api_paths_urls_and_params(self):
+        client = StubClient()
+        server = tronclass_mcp.create_mcp_server(client=client)
+        result = _run_tool(server, "raw_api", {
+            "path": "https://elearn2.fju.edu.tw/api/my-courses?page=2",
+            "params": {"conditions": {"status": ["ongoing"]}, "showAll": True, "skip": None},
+        })
+        assert result["path"] == "/api/my-courses"
+        assert result["params"] == {"page": "2", "conditions": '{"status":["ongoing"]}', "showAll": "true"}
+        assert _run_tool(server, "raw_api", {"path": "api/todos"})["path"] == "/api/todos"
+        for bad in (
+            "https://evil.example.com/api/todos",
+            "//evil.example.com/api/todos",
+            "/api/x/%2e%2e/cas",
+            "/api//evil",
+            "/cas/v1/tickets",
+            "/api/cas-login",
+            "/api/user/check-expired-password",
+            "/api/logout",
+        ):
+            with pytest.raises(Exception):
+                _run_tool(server, "raw_api", {"path": bad})
+        with pytest.raises(Exception, match="method"):
+            _run_tool(server, "raw_api", {"path": "/api/todos", "method": "TRACE"})
+
+    def test_raw_api_404_hint(self):
+        class NotFound(StubClient):
+            def request(self, method, path, params=None, json_body=None, form_body=None):
+                return {"status": 404, "ok": False, "data": {"message": "未找到資源"}}
+
+        result = _run_tool(tronclass_mcp.create_mcp_server(client=NotFound()), "raw_api", {"path": "/api/homework/1"})
+        assert "/api/activities/" in result["hint"]
+
+    def test_get_homework_falls_back_to_activity(self):
+        class Routes(StubClient):
+            def request(self, method, path, params=None, json_body=None, form_body=None):
+                self.calls.append(path)
+                if path.startswith("/api/homework/"):
+                    return {"status": 404, "ok": False, "data": {"message": "未找到資源"}}
+                return {"status": 200, "ok": True, "data": {"id": 3216811, "type": "homework"}}
+
+        client = Routes()
+        result = _run_tool(tronclass_mcp.create_mcp_server(client=client), "get_homework", {"homework_id": 3216811})
+        assert result["data"]["id"] == 3216811 and result["source"] == "/api/activities/3216811"
+        assert client.calls == ["/api/homework/3216811", "/api/activities/3216811"]
 
     def test_toolsets_control_registered_tools(self):
         names = {
@@ -1185,6 +1294,191 @@ class TestDownloadCacheAndLinks:
 
     def test_link_tool_schema_hides_context(self):
         tool = tronclass_mcp.create_mcp_server(client=self._blob())._tool_manager.get_tool("download_file")
+        assert "ctx" not in tool.parameters["properties"]
+
+
+class _UploadRecorder:
+    def __init__(self, results=None):
+        self.calls = []
+        self.results = list(results or [])
+
+    def __call__(self, content, name, *, parent_type=None, parent_id=0, source=""):
+        self.calls.append({"content": content, "name": name, "parent_type": parent_type, "parent_id": parent_id, "source": source})
+        if self.results:
+            result = self.results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        return {"ok": True, "upload": {"id": 9001, "name": name}}
+
+
+class TestUploadLinkRoute:
+    """The upload route without the MCP SDK: plain Starlette around _upload_route_handler."""
+
+    def _app(self, tickets, recorder, max_bytes=1024):
+        from starlette.applications import Starlette
+        from starlette.routing import Route
+
+        handler = tronclass_mcp._upload_route_handler(tickets, recorder, max_bytes)
+        return Starlette(routes=[Route(tronclass_mcp._UPLOAD_ROUTE_PREFIX + "/{ticket}", handler, methods=["PUT", "POST"])])
+
+    def _ticket(self, tickets, name="HW5.pdf"):
+        ticket, _ = tickets.create({"name": name, "parent_type": None, "parent_id": 0, "source": ""})
+        return ticket
+
+    def test_put_uploads_raw_body_once(self):
+        from starlette.testclient import TestClient
+
+        tickets = tronclass_mcp._UploadTickets(ttl=60)
+        recorder = _UploadRecorder()
+        ticket = self._ticket(tickets)
+        payload = bytes(range(256)) * 3
+        with TestClient(self._app(tickets, recorder)) as http:
+            response = http.put(f"/ul/{ticket}", content=payload)
+            assert response.status_code == 200, response.text
+            assert response.json()["upload_id"] == 9001
+            assert response.headers["cache-control"] == "no-store"
+            assert recorder.calls == [{"content": payload, "name": "HW5.pdf", "parent_type": None, "parent_id": 0, "source": ""}]
+            assert http.put(f"/ul/{ticket}", content=b"again").status_code == 410
+        assert len(recorder.calls) == 1
+        status = tickets.status(ticket)
+        assert status["state"] == "done" and status["result"]["upload"]["id"] == 9001
+
+    def test_post_with_data_binary_works(self):
+        from starlette.testclient import TestClient
+
+        tickets = tronclass_mcp._UploadTickets(ttl=60)
+        recorder = _UploadRecorder()
+        ticket = self._ticket(tickets)
+        with TestClient(self._app(tickets, recorder)) as http:
+            response = http.post(f"/ul/{ticket}", content=b"%PDF-1.7", headers={"Content-Type": "application/octet-stream"})
+        assert response.status_code == 200 and recorder.calls[0]["content"] == b"%PDF-1.7"
+
+    def test_unknown_and_expired_tickets_are_404(self, monkeypatch):
+        from starlette.testclient import TestClient
+
+        clock = _FakeClock()
+        monkeypatch.setattr(tronclass_mcp, "_clock", clock)
+        tickets = tronclass_mcp._UploadTickets(ttl=60)
+        recorder = _UploadRecorder()
+        ticket = self._ticket(tickets)
+        with TestClient(self._app(tickets, recorder)) as http:
+            assert http.put("/ul/not-a-ticket", content=b"x").status_code == 404
+            clock.now += 61
+            assert http.put(f"/ul/{ticket}", content=b"x").status_code == 404
+            assert http.get(f"/ul/{ticket}").status_code == 405
+        assert recorder.calls == []
+
+    def test_refusals_keep_the_link_usable(self):
+        from starlette.testclient import TestClient
+
+        tickets = tronclass_mcp._UploadTickets(ttl=60)
+        recorder = _UploadRecorder()
+        ticket = self._ticket(tickets)
+        with TestClient(self._app(tickets, recorder, max_bytes=10)) as http:
+            assert http.put(f"/ul/{ticket}", content=b"x" * 11).status_code == 413
+            assert http.put(f"/ul/{ticket}", content=b"").status_code == 400
+            multipart = http.post(f"/ul/{ticket}", files={"file": ("a.pdf", b"abc")})
+            assert multipart.status_code == 415
+            assert http.put(f"/ul/{ticket}", content=b"ok").status_code == 200
+        assert [call["content"] for call in recorder.calls] == [b"ok"]
+
+    def test_streamed_body_over_limit_without_length_is_refused(self):
+        from starlette.testclient import TestClient
+
+        tickets = tronclass_mcp._UploadTickets(ttl=60)
+        recorder = _UploadRecorder()
+        ticket = self._ticket(tickets)
+
+        def chunks():
+            for _ in range(5):
+                yield b"x" * 4
+
+        with TestClient(self._app(tickets, recorder, max_bytes=10)) as http:
+            assert http.put(f"/ul/{ticket}", content=chunks()).status_code == 413
+        assert recorder.calls == [] and tickets.status(ticket)["state"] == "pending"
+
+    def test_tronclass_failure_lets_the_client_retry(self):
+        from starlette.testclient import TestClient
+
+        tickets = tronclass_mcp._UploadTickets(ttl=60)
+        recorder = _UploadRecorder(results=[
+            {"ok": False, "stage": "upload_binary", "status": 503},
+            tronclass_mcp.TronClassError("network down"),
+        ])
+        ticket = self._ticket(tickets)
+        with TestClient(self._app(tickets, recorder)) as http:
+            assert http.put(f"/ul/{ticket}", content=b"pdf").status_code == 502
+            assert tickets.status(ticket)["state"] == "pending"
+            assert http.put(f"/ul/{ticket}", content=b"pdf").status_code == 502
+            assert "network down" in tickets.status(ticket)["last_error"]
+            assert http.put(f"/ul/{ticket}", content=b"pdf").status_code == 200
+        assert len(recorder.calls) == 3
+
+    def test_pending_tickets_are_capped(self):
+        tickets = tronclass_mcp._UploadTickets(ttl=60, max_pending=2)
+        self._ticket(tickets)
+        self._ticket(tickets)
+        with pytest.raises(tronclass_mcp.TronClassError, match="still unused"):
+            self._ticket(tickets)
+
+    def test_disabled_when_ttl_is_zero(self):
+        with pytest.raises(tronclass_mcp.TronClassError, match="disabled"):
+            tronclass_mcp._UploadTickets(ttl=0).create({"name": "a"})
+
+    def test_tickets_are_long_and_random(self):
+        tickets = tronclass_mcp._UploadTickets(ttl=60, max_pending=50)
+        made = {self._ticket(tickets) for _ in range(20)}
+        assert len(made) == 20 and all(len(ticket) >= 40 for ticket in made)
+
+    def test_max_mb_env(self, monkeypatch):
+        monkeypatch.setenv("TRONCLASS_UPLOAD_MAX_MB", "5")
+        assert tronclass_mcp._upload_max_bytes() == 5 * 1024 * 1024
+        monkeypatch.delenv("TRONCLASS_UPLOAD_MAX_MB")
+        assert tronclass_mcp._upload_max_bytes() == tronclass_mcp._DEFAULT_UPLOAD_MAX_MB * 1024 * 1024
+
+
+class TestUploadLinkTools:
+    TOKEN = "mcp-secret-token"
+
+    def _server(self, client, serve_links=True):
+        return tronclass_mcp.create_mcp_server(client=client, serve_links=serve_links, streamable_http_path=f"/{self.TOKEN}/mcp")
+
+    def test_needs_http_transport(self):
+        server = tronclass_mcp.create_mcp_server(client=StubClient())
+        with pytest.raises(Exception, match="HTTP transport"):
+            _run_tool(server, "create_upload_link", {"name": "HW.pdf"})
+
+    def test_link_upload_then_status(self, monkeypatch):
+        from starlette.testclient import TestClient
+
+        monkeypatch.setenv("TRONCLASS_PUBLIC_URL", "https://tunnel.example.com")
+        client = StubClient()
+        server = self._server(client)
+        link = _run_tool(server, "create_upload_link", {"name": "OS_HW5.pdf", "parent_type": "homework", "parent_id": 7})
+        assert link["upload_url"].startswith("https://tunnel.example.com/ul/")
+        assert self.TOKEN not in link["upload_url"]
+        pending = _run_tool(server, "get_upload_link_status", {"upload_url": link["upload_url"]})
+        assert pending["state"] == "pending" and pending["upload_id"] is None
+        payload = b"%PDF" + bytes(range(256)) * 100
+        with TestClient(server.streamable_http_app()) as http:
+            response = http.put(link["upload_url"][len("https://tunnel.example.com"):], content=payload)
+        assert response.status_code == 200 and response.json()["upload_id"] == 124
+        assert client.calls[-1] == {
+            "method": "UPLOAD_BYTES",
+            "content": payload,
+            "name": "OS_HW5.pdf",
+            "parent_type": "homework",
+            "parent_id": 7,
+            "source": "",
+        }
+        done = _run_tool(server, "get_upload_link_status", {"upload_url": link["upload_url"]})
+        assert done["state"] == "done" and done["upload_id"] == 124
+
+    def test_tools_are_student_tier_and_hide_context(self):
+        names = {tool.name for tool in tronclass_mcp.create_mcp_server(client=StubClient(), toolset="read")._tool_manager.list_tools()}
+        assert "create_upload_link" not in names and "get_upload_link_status" not in names
+        tool = tronclass_mcp.create_mcp_server(client=StubClient())._tool_manager.get_tool("create_upload_link")
         assert "ctx" not in tool.parameters["properties"]
 
 
